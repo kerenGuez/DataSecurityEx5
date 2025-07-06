@@ -25,48 +25,42 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.asymmetric.padding import PSS
 
 SERVER_URL = 'http://127.0.0.1:5000'
+TMP_USER    = 'TmpNameOfUser'
+
+def rsa_oaep_b64(pubkey, raw: bytes) -> str:
+    """Encrypt bytes with RSA-OAEP(SHA-256) and return base-64 text."""
+    cipher = pubkey.encrypt(
+        raw,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None
+        )
+    )
+    return base64.b64encode(cipher).decode('utf-8')
 
 if __name__ == '__main__':
-    resp = requests.get(f"{SERVER_URL}/ClientHello?TmpUser=TmpNameOfUser")
-    Quote = resp.json()["Quote"]
-    TMP_pubkey_pem = resp.json()["TmpPublicKey"]
-    TmpPublicKey = TMP_pubkey_pem.encode("utf-8")
-    tmp_public_key = serialization.load_pem_public_key(TmpPublicKey)
-    
-    # Example on a possible usage of encryption on client side
-    username_bytes = b"Username"
-    EncUser = tmp_public_key.encrypt(username_bytes,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-    password_bytes = b"password"
-    EncPass = tmp_public_key.encrypt(password_bytes,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-    nonce_bytes = b"1234"
-    EncNonce = tmp_public_key.encrypt(nonce_bytes,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
+    # --- Stage 1: ClientHello ---
+    resp = requests.get(f"{SERVER_URL}/ClientHello", params={"TmpUser": TMP_USER})
+    resp.raise_for_status()
 
-    encoded_EncUser = base64.b64encode(EncUser).decode('utf-8')
-    encoded_EncPass = base64.b64encode(EncPass).decode('utf-8')
-    encoded_EncNonce = base64.b64encode(EncNonce).decode('utf-8')
+    data = resp.json()
+    assert data["TMPUser"] == TMP_USER     # echo check
 
+    # Rebuild the public key from (n, e)
+    n = int.from_bytes(base64.b64decode(data["TmpPublicKey_n"]), 'big')
+    e = int(data["TmpPublicKey_e"])
+    tmp_public_key = rsa.RSAPublicNumbers(e, n).public_key(default_backend())
+
+    # We store the quote, but do _not_ compare it per the TA’s Q&A
+    quote_b64 = data["Quote"]
+
+    # --- Stage 2 stub: RegisterUser ---
     params = {
-        "TmpUser":"TmpNameOfUser",
-        "EncUser": encoded_EncUser,
-        "EncPass": encoded_EncPass,
-        "EncNonce" : encoded_EncNonce,
+        "TmpUser":  TMP_USER,
+        "EncUser":  rsa_oaep_b64(tmp_public_key, b"Username"),
+        "EncPass":  rsa_oaep_b64(tmp_public_key, b"password"),
+        "EncNonce": rsa_oaep_b64(tmp_public_key, b"1234"),
     }
-    resp = requests.get(f"{SERVER_URL}/RegisterUser", params=params)
+    resp2 = requests.get(f"{SERVER_URL}/RegisterUser", params=params)
+    print("Server /RegisterUser response:", resp2.json())
