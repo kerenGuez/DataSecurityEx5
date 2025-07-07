@@ -1,28 +1,11 @@
-from flask import Flask, jsonify, Response
 import requests
 import base64
-################ SERVER IMPORT PART ################
-from cryptography import x509
-from cryptography.x509.oid import NameOID
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from datetime import datetime, timedelta
-################ CRYPTO IMPORT PART ################
 import json
-import os
 import uuid
-import logging as log
-################ GENERAL IMPORT PART ################
 import random
-import string
-import sys
-import debugpy
-#import pytest
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding
-from cryptography.hazmat.backends import default_backend
-from cryptography.hazmat.primitives.asymmetric.padding import PSS
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding
 
 SERVER_URL = 'http://127.0.0.1:6000'
 
@@ -64,7 +47,6 @@ def server_hello_verification(data, tmp_user: str):
     
     # Convert raw RSA key bytes to cryptography RSA key
     from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
-    from cryptography.hazmat.primitives.asymmetric import rsa
     
     # Extract modulus from the raw bytes
     modulus = int.from_bytes(tmp_public_key_bytes, byteorder='big')
@@ -106,12 +88,12 @@ def register_user_success_handling(resp_data):
         print(f"Registration failed: {resp_data['Error']}")
         return None
     
-    # Get the persistent public key from the registration response
-    if "PersistentPublicKey" not in resp_data:
-        print("Error: Server did not return PersistentPublicKey")
+    # Get the fixed public key from the registration response
+    if "FixedPublicKey" not in resp_data:
+        print("Error: Server did not return FixedPublicKey")
         return None
     
-    pubkey_b64 = resp_data["PersistentPublicKey"]
+    pubkey_b64 = resp_data["FixedPublicKey"]
     
     # Convert base64 raw key bytes to cryptography RSA key
     pubkey_bytes = base64.b64decode(pubkey_b64)

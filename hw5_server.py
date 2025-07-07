@@ -2,15 +2,9 @@ from flask import Flask, request, jsonify, Response
 ################ SERVER IMPORT PART ################
 import json
 import os
-import uuid
 import logging as log
 ################ GENERAL IMPORT PART ################
-import random
-import string
-import sys
-import debugpy
 import base64
-import hashlib
 #import pytest
 
 import tpm2_pytss
@@ -19,9 +13,27 @@ from collections import defaultdict
 
 TMP_USERS = defaultdict(dict)
 MAX_TMP_USERS = None  # Will be set by querying TPM
-USER_DB = {}  # Store registered users: username -> {password, nonce, persistent_handle, pubkey_pem}
+USER_DB = {}  # Store registered users: username -> {password, nonce, pubkey_b64, persistent_template}
 
 app = Flask(__name__)
+
+
+def extract_rsa_public_key(tpm_context, handle):
+    """Extract RSA public key modulus in base64 format"""
+    try:
+        pubkey_data = tpm_context.read_public(handle)
+        rsa_unique = pubkey_data[0].publicArea.unique.rsa
+        
+        # Convert TPM RSA key modulus to base64 format for transmission
+        # Extract modulus and convert to base64
+        modulus_bytes = bytes(rsa_unique.buffer)
+        pubkey_b64 = base64.b64encode(modulus_bytes).decode()
+        
+        return pubkey_b64
+    except Exception as e:
+        log.error(f"Failed to extract RSA public key: {e}")
+        raise
+
 
 def get_tpm_transient_limit():
     """Query TPM for maximum number of transient objects supported"""
@@ -38,6 +50,7 @@ def get_tpm_transient_limit():
         # Fallback to a conservative default
         MAX_TMP_USERS = 10
         return False
+
 
 def create_rsa_template(signing=True) -> TPM2B_PUBLIC:
     object_attrs = (
@@ -78,6 +91,7 @@ def build_full_pcr_selection():
     """Build PCR selection for PCRs 0-23"""
     return TPML_PCR_SELECTION.parse("sha256:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23")
 
+
 def generate_quote(esys: ESAPI, signing_handle: ESYS_TR) -> str:
     sig_scheme = TPMT_SIG_SCHEME(
         scheme=TPM2_ALG.RSASSA,
@@ -92,6 +106,7 @@ def generate_quote(esys: ESAPI, signing_handle: ESYS_TR) -> str:
         pcr_select=pcr_selection
     )
     return base64.b64encode(bytes(quote)).decode('utf-8')
+
 
 @app.route('/ClientHello', methods=['GET'])
 def ClientHello():
@@ -135,12 +150,11 @@ def ClientHello():
         
         # Get public key from TPM
         pubkey_data = tpm_context.read_public(temp_handle)
-        rsa_parms = pubkey_data[0].publicArea.parameters.rsaDetail
         rsa_unique = pubkey_data[0].publicArea.unique.rsa
         
-        # Convert to PEM format (simplified - just base64 encode the raw key)
+        # Convert to base64 format (raw modulus)
         pubkey_bytes = bytes(rsa_unique.buffer)
-        public_key_pem = base64.b64encode(pubkey_bytes).decode()
+        public_key_b64 = base64.b64encode(pubkey_bytes).decode()
 
         # 4) Store user data in memory
         TMP_USERS[TmpUser]['temp_template'] = temp_template  # Store the template to recreate the key
@@ -153,22 +167,27 @@ def ClientHello():
         return jsonify({
             "TMPUser":        TmpUser,
             "Quote":          quote_b64,
-            "TmpPublicKey":   public_key_pem,
+            "TmpPublicKey":   public_key_b64,
         })
 
     except Exception as exc:
         log.error("Error in ClientHello", exc_info=exc)
         return jsonify({"Error": "Internal error"}), 500
 
+
 @app.route('/RegisterUser', methods=['GET'])
 def RegisterUser():
-    TmpUser = request.args.get('TmpUser', 'None')
-    encrypted_user = request.args.get('EncUser', 'None')
-    encrypted_password = request.args.get('EncPass', 'None')
-    encrypted_nonce = request.args.get('EncNonce', 'None')
+    TmpUser = request.args.get('TmpUser')
+    encrypted_user = request.args.get('EncUser')
+    encrypted_password = request.args.get('EncPass')
+    encrypted_nonce = request.args.get('EncNonce')
+    
+    # Input validation
+    if not all([TmpUser, encrypted_user, encrypted_password, encrypted_nonce]):
+        return jsonify({"Error": "Missing required parameters"}), 400
     
     if TmpUser not in TMP_USERS:
-        return jsonify({"error": "Unknown TmpUser"}), 400
+        return jsonify({"Error": "Unknown TmpUser"}), 400
 
     try:
         # Get the temporary key template from stored user data
@@ -253,8 +272,7 @@ def RegisterUser():
             tpm_context = ESAPI()
             
             # Create a template for persistent key (identified with password)
-            # Use password hash as part of the key creation
-            password_digest = hashlib.sha256(password.encode('utf-8')).digest()
+            # Use password directly as auth (avoiding external crypto libraries)
             
             # Create template for persistent key
             persistent_template = create_rsa_template(signing=False)  # For encryption/decryption
@@ -265,23 +283,18 @@ def RegisterUser():
                 persistent_handle, _, _, _, _ = tpm_context.create_primary(
                     in_sensitive=TPM2B_SENSITIVE_CREATE(
                         sensitive=TPMS_SENSITIVE_CREATE(
-                            userAuth=TPM2B_AUTH(buffer=password_digest[:16])  # Use password as auth
+                            userAuth=TPM2B_AUTH(buffer=password.encode('utf-8')[:16])  # Use password directly as auth
                         )
                     ),
                     in_public=persistent_template,
                     primary_handle=ESYS_TR.OWNER
                 )
                 
-                # Load the key to get its public key
-                pubkey_data = tpm_context.read_public(persistent_handle)
-                # Extract RSA public key components
-                rsa_parms = pubkey_data[0].publicArea.parameters.rsaDetail
-                rsa_unique = pubkey_data[0].publicArea.unique.rsa
+                # Extract the public key using the improved function
+                pubkey_b64 = extract_rsa_public_key(tpm_context, persistent_handle)
                 
-                # Convert TPM RSA key to base64 format for transmission
-                # Extract modulus and convert to base64
-                modulus_bytes = bytes(rsa_unique.buffer)
-                pubkey_pem = base64.b64encode(modulus_bytes).decode()
+                # Clean up the persistent handle to free up transient object space
+                tpm_context.flush_context(persistent_handle)
                 
             except Exception as tpm_error:
                 print(f"TPM persistent key creation failed: {tpm_error}")
@@ -296,21 +309,21 @@ def RegisterUser():
         USER_DB[username] = {
             "password": password,  # Stored in plain text for ForgotKey identification
             "nonce": nonce,        # For replay attack prevention
-            "persistent_handle": persistent_handle,
-            "pubkey_pem": pubkey_pem,
+            "pubkey_b64": pubkey_b64,
             "persistent_template": persistent_template  # Store template to recreate key
         }
 
-        print(f"User {username} registered successfully with persistent handle {persistent_handle}")
+        print(f"User {username} registered successfully with fixed public key")
         
         return jsonify({
             "Message": "RegisterUserSuccess",
-            "PersistentPublicKey": pubkey_pem
+            "FixedPublicKey": pubkey_b64
         })
         
     except Exception as e:
         print(f"Decryption error: {e}")
         return jsonify({"Error": "Decryption failed"}), 500
+
 
 @app.route('/SecretInfo', methods=['GET'])
 def SecretInfo():
@@ -337,14 +350,11 @@ def SecretInfo():
         try:
             tpm_context = ESAPI()
             
-            # Recreate the password digest
-            password_digest = hashlib.sha256(password.encode('utf-8')).digest()
-            
-            # Recreate the persistent key
+            # Recreate the persistent key using password directly as auth
             persistent_handle, _, _, _, _ = tpm_context.create_primary(
                 in_sensitive=TPM2B_SENSITIVE_CREATE(
                     sensitive=TPMS_SENSITIVE_CREATE(
-                        userAuth=TPM2B_AUTH(buffer=password_digest[:16])  # Use password as auth
+                        userAuth=TPM2B_AUTH(buffer=password.encode('utf-8')[:16])  # Use password directly as auth
                     )
                 ),
                 in_public=persistent_template,
@@ -367,7 +377,8 @@ def SecretInfo():
             
         except Exception as tpm_error:
             print(f"TPM decryption failed: {tpm_error}")
-            return jsonify({"Error": "Decryption failed"}), 400
+            # Per spec: "otherwise – do nothing" (silent failure)
+            return Response(status=204)  # No Content
         
         # Convert TPM data to bytes and decode
         secret_data = bytes(plain).decode('utf-8')
@@ -383,18 +394,19 @@ def SecretInfo():
     except Exception as e:
         print(f"Decryption error for user {user}: {e}")
         # Per spec: "otherwise – do nothing" (silent failure)
-    return jsonify({"Error": "Decryption failed"}), 400
+        return Response(status=204)  # No Content
+
 
 @app.route('/ForgotKey', methods=['GET'])
 def ForgotKey():
-    """Recover a user's persistent public key after it was lost on the client.
+    """Recover a user's fixed public key after it was lost on the client.
        Input (GET params):
            TmpUser   - the temporary username created in ClientHello
            EncUser   - base-64 of RSA-OAEP(SHA-256)-encrypted real username
            EncPass   - base-64 of RSA-OAEP(SHA-256)-encrypted password
        Output (on success):
            { "Message": "RegisterUserSuccess",
-             "PersistentPublicKey": <base-64 raw modulus of RSA key> }
+             "FixedPublicKey": <base-64 raw modulus of RSA key> }
     """
     tmp_user = request.args.get("TmpUser")
     enc_user_b64 = request.args.get("EncUser")
@@ -458,8 +470,9 @@ def ForgotKey():
     # -------- success --------
     return jsonify({
         "Message": "RegisterUserSuccess",
-        "PersistentPublicKey": record["pubkey_pem"]
+        "FixedPublicKey": record["pubkey_b64"]
     })
+
 
 def compute_mpc_result():
     """Return (num_participants:int, average:float | None).
@@ -476,6 +489,7 @@ def compute_mpc_result():
     if not values:
         return 0, None
     return len(values), sum(values) / len(values)
+
 
 @app.route('/GetResult', methods=['GET'])
 def GetResult():
@@ -506,14 +520,11 @@ def GetResult():
         persistent_template = record.get("persistent_template")
         password = record.get("password")
         
-        # Recreate the password digest
-        password_digest = hashlib.sha256(password.encode('utf-8')).digest()
-        
-        # Recreate the persistent key
+        # Recreate the persistent key using password directly as auth
         persistent_handle, _, _, _, _ = tpm.create_primary(
             in_sensitive=TPM2B_SENSITIVE_CREATE(
                 sensitive=TPMS_SENSITIVE_CREATE(
-                    userAuth=TPM2B_AUTH(buffer=password_digest[:16])  # Use password as auth
+                    userAuth=TPM2B_AUTH(buffer=password.encode('utf-8')[:16])  # Use password directly as auth
                 )
             ),
             in_public=persistent_template,
@@ -550,6 +561,7 @@ def GetResult():
         "NumParticipants":  num_participants,
         "Result":           avg          # may be null if no data yet
     })
+
 
 if __name__ == '__main__':
     # Initialize TPM transient limit before starting server
