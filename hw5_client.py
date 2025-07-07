@@ -50,12 +50,13 @@ if __name__ == '__main__':
     resp.raise_for_status()
 
     data = resp.json()
-    assert data["Message"] == "ServerHello"     # verify ServerHello response
+    print("Server /ServerHello response:", data)
+    assert data["TMPUser"] == TMP_USER     # verify ServerHello response with TMPUser echo
 
-    # Rebuild the public key from (n, e)
-    n = int.from_bytes(base64.b64decode(data["TmpPublicKey_n"]), 'big')
-    e = int(data["TmpPublicKey_e"])
-    tmp_public_key = rsa.RSAPublicNumbers(e, n).public_key(default_backend())
+    # Load the public key from PEM format
+    tmp_public_key = serialization.load_pem_public_key(
+        data["TmpPublicKey"].encode('utf-8')
+    )
 
     # We store the quote, but do _not_ compare it per the TA’s Q&A
     quote_b64 = data["Quote"]

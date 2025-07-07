@@ -141,26 +141,22 @@ def ClientHello():
             key_size=2048,
         )
         
-        # Get public key components
+        # Get public key in PEM format
         public_key = temp_private_key.public_key()
-        n = public_key.public_numbers().n
-        e = public_key.public_numbers().e
-        
-        # Convert n to bytes for base64 encoding
-        n_bytes = n.to_bytes((n.bit_length() + 7) // 8, byteorder='big')
+        public_key_pem = public_key.public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo
+        ).decode('utf-8')
 
         # 4) Store user data in memory
         TMP_USERS[TmpUser]['tpm_handle'] = signing_handle
-        TMP_USERS[TmpUser]['n'] = n_bytes
-        TMP_USERS[TmpUser]['e'] = e
         TMP_USERS[TmpUser]['private_key'] = temp_private_key
 
         # 5) Send back the ServerHello exactly as the spec requires
         return jsonify({
-            "Message":        "ServerHello",
+            "TMPUser":        TmpUser,
             "Quote":          quote_b64,
-            "TmpPublicKey_n": base64.b64encode(n_bytes).decode("utf-8"),
-            "TmpPublicKey_e": str(e),
+            "TmpPublicKey":   public_key_pem,
         })
 
     except Exception as exc:
