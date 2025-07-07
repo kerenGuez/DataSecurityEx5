@@ -31,6 +31,9 @@ TMP_USERS = defaultdict(dict)
 
 app = Flask(__name__)
 
+tmp_users = {}  # TmpUser → temporary private key
+user_db = {}    # username → { password, nonce, persistent_handle, pubkey_pem }
+
 def create_rsa_template(signing=True) -> TPM2B_PUBLIC:
     object_attrs = (
         TPMA_OBJECT.USERWITHAUTH |
@@ -138,55 +141,95 @@ def ClientHello():
         log.error("Error in ClientHello", exc_info=exc)
         return jsonify({"Error": "Internal error"}), 500
 
+# ===================== /RegisterUser =====================
 @app.route('/RegisterUser', methods=['GET'])
-def RegisterUser():
-    TmpUser = request.args.get('TmpUser', 'None')
-    encrypted_user = request.args.get('EncUser', 'None')
-    encrypted_password = request.args.get('EncPass', 'None')
-    encrypted_nonce = request.args.get('EncNonce', 'None')
-    
+def register_user():
+    tmp_user = request.args.get("TmpUser")
+    enc_user = request.args.get("EncUser")
+    enc_pass = request.args.get("EncPass")
+    enc_nonce = request.args.get("EncNonce")
+
+    if tmp_user not in tmp_users:
+        return jsonify({"error": "Unknown TmpUser"}), 400
+
+    private_key = tmp_users[tmp_user]
+
     try:
-        # Decrypt the data using the stored private key
-        if TmpUser in TMP_USERS and 'private_key' in TMP_USERS[TmpUser]:
-            private_key = TMP_USERS[TmpUser]['private_key']
-            
-            # Decrypt the encrypted data
-            user_bytes = base64.b64decode(encrypted_user)
-            user_pass = base64.b64decode(encrypted_password)
-            user_nonce = base64.b64decode(encrypted_nonce)
-            
-            # Decrypt using OAEP
-            decrypted_user = private_key.decrypt(
-                user_bytes,
-                padding.OAEP(
-                    mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(),
-                    label=None
-                )
+        # Decrypt incoming fields
+        user = private_key.decrypt(deserialize_base64(enc_user), padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)).decode()
+
+        password = private_key.decrypt(deserialize_base64(enc_pass), padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)).decode()
+
+        nonce = private_key.decrypt(deserialize_base64(enc_nonce), padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)).decode()
+
+        print(f"[+] Registering: {user} / {password} / {nonce}")
+
+        # ===== TPM persistent key creation =====
+        with ESAPI() as sapi_ctx:
+            pub_area = TPMT_PUBLIC(
+                type=TPM2_ALG.RSA,
+                nameAlg=TPM2_ALG.SHA256,
+                objectAttributes=(
+                    TPMA_OBJECT.DECRYPT |
+                    TPMA_OBJECT.SIGN_ENCRYPT |
+                    TPMA_OBJECT.USERWITHAUTH |
+                    TPMA_OBJECT.FIXEDTPM |
+                    TPMA_OBJECT.FIXEDPARENT |
+                    TPMA_OBJECT.SENSITIVEDATAORIGIN
+                ),
+                parameters=TPMU_PUBLIC_PARMS(
+                    rsaDetail=TPMS_RSA_PARMS(
+                        symmetric=TPMT_SYM_DEF_OBJECT(algorithm=TPM2_ALG.NULL),
+                        scheme=TPMT_RSA_SCHEME(scheme=TPM2_ALG.NULL),
+                        keyBits=2048,
+                        exponent=0
+                    )
+                ),
+                unique=TPMU_PUBLIC_ID(rsa=TPM2B_PUBLIC_KEY_RSA(buffer=b""))
             )
-            decrypted_pass = private_key.decrypt(
-                user_pass,
-                padding.OAEP(
-                    mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(),
-                    label=None
-                )
+
+            primary_handle, out_pub, _, _, _ = sapi_ctx.create_primary(
+                primary_handle=ESYS_TR.OWNER,
+                in_sensitive=TPM2B_SENSITIVE_CREATE(sensitive=TPMS_SENSITIVE_CREATE()),
+                in_public = TPM2B_PUBLIC(publicArea=pub_area)
             )
-            decrypted_nonce = private_key.decrypt(
-                user_nonce,
-                padding.OAEP(
-                    mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(),
-                    label=None
-                )
-            )
-            
-            print(f"Decrypted - User: {decrypted_user}, Pass: {decrypted_pass}, Nonce: {decrypted_nonce}")
-            
-        return jsonify({"Message": "RegisterUserSuccess"})
+
+            # Assign a persistent handle for this user
+            persistent_handle = 0x81000000 + len(user_db)
+            sapi_ctx.evict_control(ESYS_TR.OWNER, primary_handle, persistent_handle)
+
+            # Convert TPM public key to PEM
+            rsa_pub = out_pub.publicArea.unique.rsa.buffer
+            rsa_n = int.from_bytes(rsa_pub, byteorder='big')
+
+            public_key = rsa.RSAPublicNumbers(
+                e=65537,
+                n=rsa_n
+            ).public_key()
+
+            pubkey_pem = public_key.public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo
+            ).decode()
+
+        # ===== Save to database =====
+        user_db[user] = {
+            "password": password,
+            "nonce": nonce,
+            "persistent_handle": persistent_handle,
+            "pubkey_pem": pubkey_pem
+        }
+
+        return jsonify({
+            "Message": "RegisterUserSuccess",
+            "PersistentPublicKey": pubkey_pem
+        })
+
     except Exception as e:
-        print(f"Decryption error: {e}")
-        return jsonify({"Error": "Decryption failed"}), 500
+        return jsonify({"error": str(e)}), 500
 
 @app.route('/SecretInfo', methods=['GET'])
 def SecretInfo():
