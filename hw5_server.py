@@ -184,7 +184,6 @@ def RegisterUser():
         
         # Decrypt user data
         user_bytes = base64.b64decode(encrypted_user)
-        print(f"Attempting to decrypt user data, length: {len(user_bytes)}")
         try:
             decrypted_user = tpm_context.rsa_decrypt(
                 temp_handle,
@@ -195,14 +194,12 @@ def RegisterUser():
                 ),
                 label=None
             )
-            print(f"User data decrypted successfully, length: {len(decrypted_user)}")
         except Exception as decrypt_error:
             print(f"User data decryption failed: {decrypt_error}")
             raise
         
         # Decrypt password data
         user_pass = base64.b64decode(encrypted_password)
-        print(f"Attempting to decrypt password data, length: {len(user_pass)}")
         try:
             decrypted_pass = tpm_context.rsa_decrypt(
                 temp_handle,
@@ -213,14 +210,12 @@ def RegisterUser():
                 ),
                 label=None
             )
-            print(f"Password data decrypted successfully, length: {len(decrypted_pass)}")
         except Exception as decrypt_error:
             print(f"Password data decryption failed: {decrypt_error}")
             raise
         
         # Decrypt nonce data
         user_nonce = base64.b64decode(encrypted_nonce)
-        print(f"Attempting to decrypt nonce data, length: {len(user_nonce)}")
         try:
             decrypted_nonce = tpm_context.rsa_decrypt(
                 temp_handle,
@@ -231,7 +226,6 @@ def RegisterUser():
                 ),
                 label=None
             )
-            print(f"Nonce data decrypted successfully, length: {len(decrypted_nonce)}")
         except Exception as decrypt_error:
             print(f"Nonce data decryption failed: {decrypt_error}")
             raise
