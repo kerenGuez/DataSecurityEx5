@@ -28,8 +28,25 @@ from tpm2_pytss import *
 from collections import defaultdict
 
 TMP_USERS = defaultdict(dict)
+MAX_TMP_USERS = None  # Will be set by querying TPM
 
 app = Flask(__name__)
+
+def get_tpm_transient_limit():
+    """Query TPM for maximum number of transient objects supported"""
+    global MAX_TMP_USERS
+    try:
+        tpm_context = ESAPI()
+        caps = tpm_context.get_capability(TPM2_CAP.TPM_PROPERTIES, TPM2_PT_HR.TRANSIENT_MIN, 1)
+        max_transient_objects = caps[1].data.tpmProperties[0].value
+        print("TPM min transient objects (user limit):", max_transient_objects)
+        MAX_TMP_USERS = max_transient_objects
+        return True
+    except Exception as e:
+        print(f"Failed to query TPM transient limit: {e}")
+        # Fallback to a conservative default
+        MAX_TMP_USERS = 10
+        return False
 
 def create_rsa_template(signing=True) -> TPM2B_PUBLIC:
     object_attrs = (
@@ -90,6 +107,17 @@ def ClientHello():
     TmpUser = request.args.get('TmpUser', None)
     if not TmpUser:
         return jsonify({"Error": "TmpUser missing"}), 400
+    
+    # Check if we've reached the maximum number of users (TPM transient object limit)
+    if MAX_TMP_USERS is None:
+        get_tpm_transient_limit()  # Initialize if not set
+    
+    if len(TMP_USERS) >= MAX_TMP_USERS:
+        return jsonify({"Error": "Maximum number of temporary users reached"}), 503
+    
+    # Check if user already exists
+    if TmpUser in TMP_USERS:
+        return jsonify({"Error": "TmpUser already exists"}), 409
 
     try:
         # Initialize TPM context
@@ -128,7 +156,7 @@ def ClientHello():
 
         # 5) Send back the ServerHello exactly as the spec requires
         return jsonify({
-            "TMPUser":        TmpUser,
+            "Message":        "ServerHello",
             "Quote":          quote_b64,
             "TmpPublicKey_n": base64.b64encode(n_bytes).decode("utf-8"),
             "TmpPublicKey_e": str(e),
@@ -201,9 +229,13 @@ def ReceiveResult():
     return jsonify({"Message": "ComputationResult"})
 
 if __name__ == '__main__':
+    # Initialize TPM transient limit before starting server
+    if not get_tpm_transient_limit():
+        print("Warning: Using fallback TPM transient limit of 10")
+    
     # For Debugging
     # debugpy.listen(("0.0.0.0", 5678))
     # print("Waiting for debugger attach on port 5678...")
     # debugpy.wait_for_client()
     # debugpy.breakpoint() 
-    app.run(host='0.0.0.0', port=5000)
+    app.run(host='0.0.0.0', port=6000)

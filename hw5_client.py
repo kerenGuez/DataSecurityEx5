@@ -24,8 +24,13 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.asymmetric.padding import PSS
 
-SERVER_URL = 'http://127.0.0.1:5000'
-TMP_USER    = 'TmpNameOfUser'
+SERVER_URL = 'http://127.0.0.1:6000'
+
+def generate_tmp_user():
+    """Generate a random temporary username for the session."""
+    return f"tmpuser_{uuid.uuid4().hex[:8]}"
+
+TMP_USER = generate_tmp_user()
 
 def rsa_oaep_b64(pubkey, raw: bytes) -> str:
     """Encrypt bytes with RSA-OAEP(SHA-256) and return base-64 text."""
@@ -45,7 +50,7 @@ if __name__ == '__main__':
     resp.raise_for_status()
 
     data = resp.json()
-    assert data["TMPUser"] == TMP_USER     # echo check
+    assert data["Message"] == "ServerHello"     # verify ServerHello response
 
     # Rebuild the public key from (n, e)
     n = int.from_bytes(base64.b64decode(data["TmpPublicKey_n"]), 'big')
@@ -54,8 +59,6 @@ if __name__ == '__main__':
 
     # We store the quote, but do _not_ compare it per the TA’s Q&A
     quote_b64 = data["Quote"]
-    print("quote_b64", quote_b64)
-
     # --- Stage 2 stub: RegisterUser ---
     params = {
         "TmpUser":  TMP_USER,
