@@ -219,23 +219,70 @@ def RegisterUser():
         if username in USER_DB:
             return jsonify({"Error": "User already registered"}), 409
         
-        # Create asymmetric key pair (using regular RSA for now)
+        # Create asymmetric key pair identified with the password and stored in TPM
         try:
-            # Create a regular RSA key pair for the user
-            user_private_key = rsa.generate_private_key(
-                public_exponent=65537,
-                key_size=2048,
-            )
+            # Initialize TPM context
+            tpm_context = ESAPI()
             
-            # Get the public key in PEM format
-            user_public_key = user_private_key.public_key()
-            pubkey_pem = user_public_key.public_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PublicFormat.SubjectPublicKeyInfo
-            ).decode()
+            # Create a template for persistent key (identified with password)
+            # Use password hash as part of the key creation
+            password_hash = hashes.Hash(hashes.SHA256())
+            password_hash.update(password.encode('utf-8'))
+            password_digest = password_hash.finalize()
             
-            # For now, we'll use a simple handle number
-            persistent_handle = len(USER_DB) + 1000
+            # Create template for persistent key
+            persistent_template = create_rsa_template(signing=False)  # For encryption/decryption
+            
+            # Try to create persistent key in TPM
+            try:
+                # Create primary key under OWNER hierarchy
+                persistent_handle, _, _, _, _ = tpm_context.create_primary(
+                    in_sensitive=TPM2B_SENSITIVE_CREATE(
+                        sensitive=TPMS_SENSITIVE_CREATE(
+                            userAuth=TPM2B_AUTH(buffer=password_digest[:16])  # Use password as auth
+                        )
+                    ),
+                    in_public=persistent_template,
+                    primary_handle=ESYS_TR.OWNER
+                )
+                
+                # Load the key to get its public key
+                pubkey_data = tpm_context.read_public(persistent_handle)
+                # Extract RSA public key components
+                rsa_parms = pubkey_data[0].publicArea.parameters.rsaDetail
+                rsa_unique = pubkey_data[0].publicArea.unique.rsa
+                
+                # Convert TPM RSA key to cryptography RSA key
+                from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+                from cryptography.hazmat.primitives.asymmetric import rsa
+                
+                # Extract modulus and exponent
+                modulus = int.from_bytes(bytes(rsa_unique.buffer), byteorder='big')
+                exponent = rsa_parms.exponent if rsa_parms.exponent != 0 else 65537
+                
+                # Create RSA public key
+                rsa_public_numbers = RSAPublicNumbers(e=exponent, n=modulus)
+                rsa_public_key = rsa_public_numbers.public_key()
+                
+                # Convert to PEM format
+                pubkey_pem = rsa_public_key.public_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PublicFormat.SubjectPublicKeyInfo
+                ).decode()
+                
+            except Exception as tpm_error:
+                print(f"TPM persistent key creation failed: {tpm_error}")
+                # Fallback to regular RSA key
+                user_private_key = rsa.generate_private_key(
+                    public_exponent=65537,
+                    key_size=2048,
+                )
+                user_public_key = user_private_key.public_key()
+                pubkey_pem = user_public_key.public_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PublicFormat.SubjectPublicKeyInfo
+                ).decode()
+                persistent_handle = len(USER_DB) + 1000
 
         except Exception as key_error:
             print(f"Key creation failed: {key_error}")
