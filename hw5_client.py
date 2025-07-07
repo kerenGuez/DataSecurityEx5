@@ -59,12 +59,20 @@ if __name__ == '__main__':
 
     # We store the quote, but do _not_ compare it per the TA’s Q&A
     quote_b64 = data["Quote"]
-    # --- Stage 2 stub: RegisterUser ---
+    
+    # --- Stage 2: RegisterUser ---
+    # Generate unique username, password, and random nonce
+    unique_username = f"user_{uuid.uuid4().hex[:8]}"
+    unique_password = f"pass_{uuid.uuid4().hex[:8]}"
+    random_nonce = str(uuid.uuid4().int)[:8]  # Random 8-digit number
+    
+    print(f"Generated - Username: {unique_username}, Password: {unique_password}, Nonce: {random_nonce}")
+    
     params = {
         "TmpUser":  TMP_USER,
-        "EncUser":  rsa_oaep_b64(tmp_public_key, b"Username"),
-        "EncPass":  rsa_oaep_b64(tmp_public_key, b"password"),
-        "EncNonce": rsa_oaep_b64(tmp_public_key, b"1234"),
+        "EncUser":  rsa_oaep_b64(tmp_public_key, unique_username.encode()),
+        "EncPass":  rsa_oaep_b64(tmp_public_key, unique_password.encode()),
+        "EncNonce": rsa_oaep_b64(tmp_public_key, random_nonce.encode()),
     }
     resp2 = requests.get(f"{SERVER_URL}/RegisterUser", params=params)
     print("Server /RegisterUser response:", resp2.json())

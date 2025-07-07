@@ -29,6 +29,7 @@ from collections import defaultdict
 
 TMP_USERS = defaultdict(dict)
 MAX_TMP_USERS = None  # Will be set by querying TPM
+USER_DB = {}  # Store registered users: username -> {password, nonce, persistent_handle, pubkey_pem}
 
 app = Flask(__name__)
 
@@ -173,45 +174,92 @@ def RegisterUser():
     encrypted_password = request.args.get('EncPass', 'None')
     encrypted_nonce = request.args.get('EncNonce', 'None')
     
+    if TmpUser not in TMP_USERS:
+        return jsonify({"error": "Unknown TmpUser"}), 400
+
     try:
-        # Decrypt the data using the stored private key
-        if TmpUser in TMP_USERS and 'private_key' in TMP_USERS[TmpUser]:
-            private_key = TMP_USERS[TmpUser]['private_key']
-            
-            # Decrypt the encrypted data
-            user_bytes = base64.b64decode(encrypted_user)
-            user_pass = base64.b64decode(encrypted_password)
-            user_nonce = base64.b64decode(encrypted_nonce)
-            
-            # Decrypt using OAEP
-            decrypted_user = private_key.decrypt(
-                user_bytes,
-                padding.OAEP(
-                    mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(),
-                    label=None
-                )
+        # Get the private key from stored user data
+        private_key = TMP_USERS[TmpUser]['private_key']
+        
+        # Decrypt the encrypted data
+        user_bytes = base64.b64decode(encrypted_user)
+        user_pass = base64.b64decode(encrypted_password)
+        user_nonce = base64.b64decode(encrypted_nonce)
+        
+        # Decrypt using OAEP
+        decrypted_user = private_key.decrypt(
+            user_bytes,
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None
             )
-            decrypted_pass = private_key.decrypt(
-                user_pass,
-                padding.OAEP(
-                    mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(),
-                    label=None
-                )
+        )
+        decrypted_pass = private_key.decrypt(
+            user_pass,
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None
             )
-            decrypted_nonce = private_key.decrypt(
-                user_nonce,
-                padding.OAEP(
-                    mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(),
-                    label=None
-                )
+        )
+        decrypted_nonce = private_key.decrypt(
+            user_nonce,
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None
+            )
+        )
+        
+        # Decode bytes to strings
+        username = decrypted_user.decode('utf-8')
+        password = decrypted_pass.decode('utf-8')
+        nonce = decrypted_nonce.decode('utf-8')
+        
+        print(f"Decrypted - User: {username}, Pass: {password}, Nonce: {nonce}")
+        
+        # Check if user already exists
+        if username in USER_DB:
+            return jsonify({"Error": "User already registered"}), 409
+        
+        # Create asymmetric key pair (using regular RSA for now)
+        try:
+            # Create a regular RSA key pair for the user
+            user_private_key = rsa.generate_private_key(
+                public_exponent=65537,
+                key_size=2048,
             )
             
-            print(f"Decrypted - User: {decrypted_user}, Pass: {decrypted_pass}, Nonce: {decrypted_nonce}")
+            # Get the public key in PEM format
+            user_public_key = user_private_key.public_key()
+            pubkey_pem = user_public_key.public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo
+            ).decode()
             
-        return jsonify({"Message": "RegisterUserSuccess"})
+            # For now, we'll use a simple handle number
+            persistent_handle = len(USER_DB) + 1000
+
+        except Exception as key_error:
+            print(f"Key creation failed: {key_error}")
+            return jsonify({"Error": "Failed to create user key"}), 500
+
+        # Save authentication data and nonce (for replay attack prevention)
+        USER_DB[username] = {
+            "password": password,  # Stored in plain text for ForgotKey identification
+            "nonce": nonce,        # For replay attack prevention
+            "persistent_handle": persistent_handle,
+            "pubkey_pem": pubkey_pem
+        }
+
+        print(f"User {username} registered successfully with persistent handle {persistent_handle}")
+        
+        return jsonify({
+            "Message": "RegisterUserSuccess",
+            "PersistentPublicKey": pubkey_pem
+        })
+        
     except Exception as e:
         print(f"Decryption error: {e}")
         return jsonify({"Error": "Decryption failed"}), 500
