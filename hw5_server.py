@@ -52,32 +52,34 @@ def get_tpm_transient_limit():
         return False
 
 
-def create_rsa_template(signing=True) -> TPM2B_PUBLIC:
-    object_attrs = (
-        TPMA_OBJECT.USERWITHAUTH |
-        TPMA_OBJECT.SENSITIVEDATAORIGIN
-    )
-    if signing:
-        object_attrs |= TPMA_OBJECT.SIGN_ENCRYPT
-    else:
-        object_attrs |= TPMA_OBJECT.DECRYPT
-
-    rsa_scheme = TPMT_RSA_SCHEME(scheme=TPM2_ALG.NULL)
-    if signing:
-        rsa_scheme = TPMT_RSA_SCHEME(
+def build_rsa_key_spec(is_signing_key=False) -> TPM2B_PUBLIC:
+    """Construct RSA key specification with appropriate attributes and scheme"""
+    # Initialize base object attributes
+    key_flags = TPMA_OBJECT.SENSITIVEDATAORIGIN | TPMA_OBJECT.USERWITHAUTH
+    
+    # Add signing or decryption capability based on key type
+    if is_signing_key:
+        key_flags |= TPMA_OBJECT.SIGN_ENCRYPT
+        # Configure signing scheme for quote generation
+        key_scheme = TPMT_RSA_SCHEME(
             scheme=TPM2_ALG.RSASSA,
             details=TPMU_ASYM_SCHEME(rsassa={"hashAlg": TPM2_ALG.SHA256})
         )
+    else:
+        key_flags |= TPMA_OBJECT.DECRYPT
+        # Use NULL scheme for encryption/decryption keys
+        key_scheme = TPMT_RSA_SCHEME(scheme=TPM2_ALG.NULL)
 
+    # Build the complete public key specification
     return TPM2B_PUBLIC(
         publicArea=TPMT_PUBLIC(
             type=TPM2_ALG.RSA,
             nameAlg=TPM2_ALG.SHA256,
-            objectAttributes=object_attrs,
+            objectAttributes=key_flags,
             parameters=TPMU_PUBLIC_PARMS(
                 rsaDetail=TPMS_RSA_PARMS(
                     symmetric=TPMT_SYM_DEF_OBJECT(algorithm=TPM2_ALG.NULL),
-                    scheme=rsa_scheme,
+                    scheme=key_scheme,
                     keyBits=2048,
                     exponent=0
                 )
@@ -92,20 +94,30 @@ def build_full_pcr_selection():
     return TPML_PCR_SELECTION.parse("sha256:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23")
 
 
-def generate_quote(esys: ESAPI, signing_handle: ESYS_TR) -> str:
-    sig_scheme = TPMT_SIG_SCHEME(
+def create_tpm_attestation_quote(tpm_context: ESAPI, quote_key_handle: ESYS_TR) -> str:
+    """Generate TPM attestation quote for remote attestation"""
+    # Define signature scheme for quote signing
+    quote_signature_config = TPMT_SIG_SCHEME(
         scheme=TPM2_ALG.RSASSA,
         details=TPMU_SIG_SCHEME(rsassa={"hashAlg": TPM2_ALG.SHA256})
     )
-    pcr_selection = build_full_pcr_selection()
-    qualifying_data = TPM2B_DATA(buffer=b"")
-    quote, _ = esys.quote(
-        sign_handle=signing_handle,
-        qualifying_data=qualifying_data,
-        in_scheme=sig_scheme,
-        pcr_select=pcr_selection
+    
+    # Select PCRs to include in quote (all PCRs 0-23)
+    pcr_list = build_full_pcr_selection()
+    
+    # No additional qualifying data needed
+    extra_data = TPM2B_DATA(buffer=b"")
+    
+    # Generate the quote using TPM
+    attestation_result, _ = tpm_context.quote(
+        sign_handle=quote_key_handle,
+        qualifying_data=extra_data,
+        in_scheme=quote_signature_config,
+        pcr_select=pcr_list
     )
-    return base64.b64encode(bytes(quote)).decode('utf-8')
+    
+    # Convert quote to base64 string for transmission
+    return base64.b64encode(bytes(attestation_result)).decode('utf-8')
 
 
 @app.route('/ClientHello', methods=['GET'])
@@ -130,18 +142,18 @@ def ClientHello():
         tpm_context = ESAPI()
         
         # 1) Create TPM signing key for quote generation
-        signing_template = create_rsa_template(signing=True)
+        signing_template = build_rsa_key_spec(is_signing_key=True)
         signing_handle, _, _, _, _ = tpm_context.create_primary(
             in_sensitive=TPM2B_SENSITIVE_CREATE(),
             in_public=signing_template,
             primary_handle=ESYS_TR.OWNER
         )
         
-        # 2) Generate TPM quote using your existing function
-        quote_b64 = generate_quote(tpm_context, signing_handle)
+        # 2) Generate TPM attestation quote
+        quote_b64 = create_tpm_attestation_quote(tpm_context, signing_handle)
         
         # 3) Create temporary TPM key pair for client communication
-        temp_template = create_rsa_template(signing=False)  # For encryption/decryption
+        temp_template = build_rsa_key_spec(is_signing_key=False)  # For encryption/decryption
         temp_handle, _, _, _, _ = tpm_context.create_primary(
             in_sensitive=TPM2B_SENSITIVE_CREATE(),
             in_public=temp_template,
@@ -275,7 +287,7 @@ def RegisterUser():
             # Use password directly as auth (avoiding external crypto libraries)
             
             # Create template for persistent key
-            persistent_template = create_rsa_template(signing=False)  # For encryption/decryption
+            persistent_template = build_rsa_key_spec(is_signing_key=False)  # For encryption/decryption
             
             # Try to create persistent key in TPM
             try:

@@ -27,7 +27,7 @@ def rsa_oaep_b64(pubkey, raw: bytes) -> str:
 
 def client_hello(tmp_user: str):
     """
-    Step 1: ClientHello – Client -> Server (TMPUser)
+    Step 1: ClientHello - Client -> Server (TMPUser)
     The client sends a temporary username that will be used for initial identification.
     """
     resp = requests.get(f"{SERVER_URL}/ClientHello", params={"TmpUser": tmp_user})
@@ -36,7 +36,7 @@ def client_hello(tmp_user: str):
 
 def server_hello_verification(data, tmp_user: str):
     """
-    Step 2: ServerHello(Quote, TMPUser, TmpPublicKey) – Server -> Client
+    Step 2: ServerHello(Quote, TMPUser, TmpPublicKey) - Server -> Client
     Response to the client's ClientHello message. The server response contains the temporary public key along with a quote.
     """
     print("Server /ServerHello response:", data)
@@ -63,7 +63,7 @@ def server_hello_verification(data, tmp_user: str):
 
 def register_user(tmp_user: str, tmp_public_key, username: str, password: str, nonce: str):
     """
-    Step 3: RegisterUser(TMPUser, EncryptedTMPPK(Username, Password, Nonce)) – Client -> Server
+    Step 3: RegisterUser(TMPUser, EncryptedTMPPK(Username, Password, Nonce)) - Client -> Server
     A message used to register a new user in the system. Each registration includes a nonce to prevent replay attacks.
     """
     params = {
@@ -78,7 +78,7 @@ def register_user(tmp_user: str, tmp_public_key, username: str, password: str, n
 
 def register_user_success_handling(resp_data):
     """
-    Step 4: RegisterUserSuccess(PersistentPublicKey) – Server -> Client
+    Step 4: RegisterUserSuccess(PersistentPublicKey) - Server -> Client
     Message confirming successful user registration and sending the public key to the client.
     """
     print("Server /RegisterUser response:", resp_data)
@@ -109,7 +109,7 @@ def register_user_success_handling(resp_data):
 
 def secret_info(username: str, pers_pubkey, secret_data: bytes):
     """
-    Step 5: SecretInfo(User, EncryptedPersistentPublicKey(Data)) – Client -> Server
+    Step 5: SecretInfo(User, EncryptedPersistentPublicKey(Data)) - Client -> Server
     A message allowing the user to send their secret data, encrypted using the fixed public key.
     """
     enc_secret = rsa_oaep_b64(pers_pubkey, secret_data)
@@ -125,16 +125,16 @@ def secret_info(username: str, pers_pubkey, secret_data: bytes):
 
 def data_received_handling(resp_data):
     """
-    Step 6: DataReceived(Ack) – Server -> Client
+    Step 6: DataReceived(Ack) - Server -> Client
     Server side: Acknowledgment of receipt of the secret data.
     """
     print("Server /SecretInfo response:", resp_data)
 
 def forgot_key(username: str, password: str):
     """
-    Step 7: ForgotKey(TMPUser, EncryptedTMPPK(User, Password)) – Client -> Server
+    Step 7: ForgotKey(TMPUser, EncryptedTMPPK(User, Password)) - Client -> Server
     A message that the client can send if it has crashed or lost its public key, allowing it to recover the key.
-    Note: Before sending this message, the client must rerun the ServerHello–ClientHello exchange to obtain a new temporary public key.
+    Note: Before sending this message, the client must rerun the ServerHello-ClientHello exchange to obtain a new temporary public key.
     """
     tmp_user = generate_tmp_user()
 
@@ -158,7 +158,7 @@ def forgot_key(username: str, password: str):
 
 def get_result(username: str, password: str, persistent_pubkey):
     """
-    Step 8: GetResult(User, EncryptedPersistentPublicKey(EncryptedPassword)) – Client -> Server
+    Step 8: GetResult(User, EncryptedPersistentPublicKey(EncryptedPassword)) - Client -> Server
     A request to receive the result of the multi-party computation.
     """
     enc_pass = rsa_oaep_b64(persistent_pubkey, password.encode())
@@ -175,7 +175,7 @@ def get_result(username: str, password: str, persistent_pubkey):
 
 def result_handling(answer):
     """
-    Step 9: Result(ComputationResult) – Server -> Client
+    Step 9: Result(ComputationResult) - Server -> Client
     Sending the result of the multi-party computation.
     """
     print("MPC Result:", answer)
