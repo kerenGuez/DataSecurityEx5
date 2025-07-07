@@ -1,11 +1,5 @@
 from flask import Flask, request, jsonify, Response
 ################ SERVER IMPORT PART ################
-from cryptography import x509
-from cryptography.x509.oid import NameOID
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from datetime import datetime, timedelta
-################ CRYPTO IMPORT PART ################
 import json
 import os
 import uuid
@@ -16,12 +10,8 @@ import string
 import sys
 import debugpy
 import base64
+import hashlib
 #import pytest
-
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding
-from cryptography.hazmat.backends import default_backend
-from cryptography.hazmat.primitives.asymmetric.padding import PSS
 
 import tpm2_pytss
 from tpm2_pytss import *
@@ -135,22 +125,26 @@ def ClientHello():
         # 2) Generate TPM quote using your existing function
         quote_b64 = generate_quote(tpm_context, signing_handle)
         
-        # 3) Create temporary RSA key pair for client communication
-        temp_private_key = rsa.generate_private_key(
-            public_exponent=65537,
-            key_size=2048,
+        # 3) Create temporary TPM key pair for client communication
+        temp_template = create_rsa_template(signing=False)  # For encryption/decryption
+        temp_handle, _, _, _, _ = tpm_context.create_primary(
+            in_sensitive=TPM2B_SENSITIVE_CREATE(),
+            in_public=temp_template,
+            primary_handle=ESYS_TR.OWNER
         )
         
-        # Get public key in PEM format
-        public_key = temp_private_key.public_key()
-        public_key_pem = public_key.public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo
-        ).decode('utf-8')
+        # Get public key from TPM
+        pubkey_data = tpm_context.read_public(temp_handle)
+        rsa_parms = pubkey_data[0].publicArea.parameters.rsaDetail
+        rsa_unique = pubkey_data[0].publicArea.unique.rsa
+        
+        # Convert to PEM format (simplified - just base64 encode the raw key)
+        pubkey_bytes = bytes(rsa_unique.buffer)
+        public_key_pem = base64.b64encode(pubkey_bytes).decode()
 
         # 4) Store user data in memory
         TMP_USERS[TmpUser]['tpm_handle'] = signing_handle
-        TMP_USERS[TmpUser]['private_key'] = temp_private_key
+        TMP_USERS[TmpUser]['temp_template'] = temp_template  # Store the template to recreate the key
 
         # 5) Send back the ServerHello exactly as the spec requires
         return jsonify({
@@ -174,44 +168,78 @@ def RegisterUser():
         return jsonify({"error": "Unknown TmpUser"}), 400
 
     try:
-        # Get the private key from stored user data
-        private_key = TMP_USERS[TmpUser]['private_key']
+        # Get the temporary key template from stored user data
+        temp_template = TMP_USERS[TmpUser]['temp_template']
         
-        # Decrypt the encrypted data
+        # Create new TPM context and recreate the temporary key
+        tpm_context = ESAPI()
+        temp_handle, _, _, _, _ = tpm_context.create_primary(
+            in_sensitive=TPM2B_SENSITIVE_CREATE(),
+            in_public=temp_template,
+            primary_handle=ESYS_TR.OWNER
+        )
+        
+        # Decrypt user data
         user_bytes = base64.b64decode(encrypted_user)
+        print(f"Attempting to decrypt user data, length: {len(user_bytes)}")
+        try:
+            decrypted_user = tpm_context.rsa_decrypt(
+                temp_handle,
+                user_bytes,
+                in_scheme=TPMT_RSA_DECRYPT(
+                    scheme=TPM2_ALG.OAEP,
+                    details=TPMU_ASYM_SCHEME(oaep={"hashAlg": TPM2_ALG.SHA256})
+                ),
+                label=None
+            )
+            print(f"User data decrypted successfully, length: {len(decrypted_user)}")
+        except Exception as decrypt_error:
+            print(f"User data decryption failed: {decrypt_error}")
+            raise
+        
+        # Decrypt password data
         user_pass = base64.b64decode(encrypted_password)
+        print(f"Attempting to decrypt password data, length: {len(user_pass)}")
+        try:
+            decrypted_pass = tpm_context.rsa_decrypt(
+                temp_handle,
+                user_pass,
+                in_scheme=TPMT_RSA_DECRYPT(
+                    scheme=TPM2_ALG.OAEP,
+                    details=TPMU_ASYM_SCHEME(oaep={"hashAlg": TPM2_ALG.SHA256})
+                ),
+                label=None
+            )
+            print(f"Password data decrypted successfully, length: {len(decrypted_pass)}")
+        except Exception as decrypt_error:
+            print(f"Password data decryption failed: {decrypt_error}")
+            raise
+        
+        # Decrypt nonce data
         user_nonce = base64.b64decode(encrypted_nonce)
+        print(f"Attempting to decrypt nonce data, length: {len(user_nonce)}")
+        try:
+            decrypted_nonce = tpm_context.rsa_decrypt(
+                temp_handle,
+                user_nonce,
+                in_scheme=TPMT_RSA_DECRYPT(
+                    scheme=TPM2_ALG.OAEP,
+                    details=TPMU_ASYM_SCHEME(oaep={"hashAlg": TPM2_ALG.SHA256})
+                ),
+                label=None
+            )
+            print(f"Nonce data decrypted successfully, length: {len(decrypted_nonce)}")
+        except Exception as decrypt_error:
+            print(f"Nonce data decryption failed: {decrypt_error}")
+            raise
         
-        # Decrypt using OAEP
-        decrypted_user = private_key.decrypt(
-            user_bytes,
-            padding.OAEP(
-                mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                algorithm=hashes.SHA256(),
-                label=None
-            )
-        )
-        decrypted_pass = private_key.decrypt(
-            user_pass,
-            padding.OAEP(
-                mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                algorithm=hashes.SHA256(),
-                label=None
-            )
-        )
-        decrypted_nonce = private_key.decrypt(
-            user_nonce,
-            padding.OAEP(
-                mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                algorithm=hashes.SHA256(),
-                label=None
-            )
-        )
+        # Convert TPM data to bytes and decode to strings
+        username = bytes(decrypted_user).decode('utf-8')
+        password = bytes(decrypted_pass).decode('utf-8')
+        nonce = bytes(decrypted_nonce).decode('utf-8')
         
-        # Decode bytes to strings
-        username = decrypted_user.decode('utf-8')
-        password = decrypted_pass.decode('utf-8')
-        nonce = decrypted_nonce.decode('utf-8')
+        # Clean up the temporary TPM handle
+        tpm_context.flush_context(temp_handle)
         
         print(f"Decrypted - User: {username}, Pass: {password}, Nonce: {nonce}")
         
@@ -226,9 +254,7 @@ def RegisterUser():
             
             # Create a template for persistent key (identified with password)
             # Use password hash as part of the key creation
-            password_hash = hashes.Hash(hashes.SHA256())
-            password_hash.update(password.encode('utf-8'))
-            password_digest = password_hash.finalize()
+            password_digest = hashlib.sha256(password.encode('utf-8')).digest()
             
             # Create template for persistent key
             persistent_template = create_rsa_template(signing=False)  # For encryption/decryption
@@ -252,37 +278,15 @@ def RegisterUser():
                 rsa_parms = pubkey_data[0].publicArea.parameters.rsaDetail
                 rsa_unique = pubkey_data[0].publicArea.unique.rsa
                 
-                # Convert TPM RSA key to cryptography RSA key
-                from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
-                from cryptography.hazmat.primitives.asymmetric import rsa
-                
-                # Extract modulus and exponent
-                modulus = int.from_bytes(bytes(rsa_unique.buffer), byteorder='big')
-                exponent = rsa_parms.exponent if rsa_parms.exponent != 0 else 65537
-                
-                # Create RSA public key
-                rsa_public_numbers = RSAPublicNumbers(e=exponent, n=modulus)
-                rsa_public_key = rsa_public_numbers.public_key()
-                
-                # Convert to PEM format
-                pubkey_pem = rsa_public_key.public_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PublicFormat.SubjectPublicKeyInfo
-                ).decode()
+                # Convert TPM RSA key to base64 format for transmission
+                # Extract modulus and convert to base64
+                modulus_bytes = bytes(rsa_unique.buffer)
+                pubkey_pem = base64.b64encode(modulus_bytes).decode()
                 
             except Exception as tpm_error:
                 print(f"TPM persistent key creation failed: {tpm_error}")
-                # Fallback to regular RSA key
-                user_private_key = rsa.generate_private_key(
-                    public_exponent=65537,
-                    key_size=2048,
-                )
-                user_public_key = user_private_key.public_key()
-                pubkey_pem = user_public_key.public_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PublicFormat.SubjectPublicKeyInfo
-                ).decode()
-                persistent_handle = len(USER_DB) + 1000
+                # No fallback - TPM is required for server
+                return jsonify({"Error": "TPM key creation failed"}), 500
 
         except Exception as key_error:
             print(f"Key creation failed: {key_error}")
@@ -309,7 +313,59 @@ def RegisterUser():
 
 @app.route('/SecretInfo', methods=['GET'])
 def SecretInfo():
+    # user = request.args.get("User")
+    # enc_data_b = request.args.get("EncData")
+    
+    # # Sanity checks
+    # if not user or not enc_data_b:
+    #     return jsonify({"Error": "Missing User or EncData"}), 400
+    
+    # if user not in USER_DB:
+    #     return jsonify({"Error": "Unknown user"}), 404
+    
+    # try:
+    #     # Get the encrypted data
+    #     cipher = base64.b64decode(enc_data_b)
+        
+    #     # Get the TPM persistent handle
+    #     user_data = USER_DB[user]
+    #     persistent_handle = user_data.get("persistent_handle")
+        
+    #     # Decrypt using TPM persistent key
+    #     try:
+    #         tpm_context = ESAPI()
+    #         # Load the persistent key using the handle
+    #         key_tr = tpm_context.load(ESYS_TR.OWNER, None, persistent_handle, None)
+            
+    #         plain = tpm_context.rsa_decrypt(
+    #             key_tr,
+    #             cipher,
+    #             in_scheme=TPMT_RSA_DECRYPT(
+    #                 scheme=TPM2_ALG.OAEP,
+    #                 details=TPMU_ASYM_SCHEME(oaep={"hashAlg": TPM2_ALG.SHA256})
+    #             ),
+    #             label=None
+    #         )
+    #         tpm_context.flush_context(key_tr)
+    #     except Exception as tpm_error:
+    #         print(f"TPM decryption failed: {tpm_error}")
+    #         return jsonify({"Error": "Decryption failed"}), 400
+        
+    #     # Convert TPM data to bytes and decode
+    #     secret_data = bytes(plain).decode('utf-8')
+    #     print(f"Decrypted secret data for user {user}: {secret_data}")
+        
+    #     # Store the secret data in the database
+    #     if "secret_data" not in user_data:
+    #         user_data["secret_data"] = []
+    #     user_data["secret_data"].append(secret_data)
+        
     return jsonify({"Message": "DataReceived"})
+        
+    # except Exception as e:
+    #     print(f"Decryption error for user {user}: {e}")
+    #     # Per spec: "otherwise – do nothing" (silent failure)
+    # return jsonify({"Error": "Decryption failed"}), 400
 
 @app.route('/ForgotKey', methods=['GET'])
 def ForgotKey():

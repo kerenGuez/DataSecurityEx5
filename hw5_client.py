@@ -53,10 +53,20 @@ if __name__ == '__main__':
     print("Server /ServerHello response:", data)
     assert data["TMPUser"] == TMP_USER     # verify ServerHello response with TMPUser echo
 
-    # Load the public key from PEM format
-    tmp_public_key = serialization.load_pem_public_key(
-        data["TmpPublicKey"].encode('utf-8')
-    )
+    # Load the public key from base64 format (server sends raw key bytes)
+    tmp_public_key_bytes = base64.b64decode(data["TmpPublicKey"])
+    
+    # Convert raw RSA key bytes to cryptography RSA key
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    
+    # Extract modulus from the raw bytes
+    modulus = int.from_bytes(tmp_public_key_bytes, byteorder='big')
+    exponent = 65537  # Default RSA exponent
+    
+    # Create RSA public key
+    rsa_public_numbers = RSAPublicNumbers(e=exponent, n=modulus)
+    tmp_public_key = rsa_public_numbers.public_key()
 
     # We store the quote, but do _not_ compare it per the TA’s Q&A
     quote_b64 = data["Quote"]
@@ -76,4 +86,39 @@ if __name__ == '__main__':
         "EncNonce": rsa_oaep_b64(tmp_public_key, random_nonce.encode()),
     }
     resp2 = requests.get(f"{SERVER_URL}/RegisterUser", params=params)
-    print("Server /RegisterUser response:", resp2.json())
+    resp2_data = resp2.json()
+    print("Server /RegisterUser response:", resp2_data)
+    
+    # Check if registration was successful
+    if "Error" in resp2_data:
+        print(f"Registration failed: {resp2_data['Error']}")
+        exit(1)
+    
+    # --- Stage 3: SecretInfo ---
+    # Get the persistent public key from the registration response
+    # if "PersistentPublicKey" not in resp2_data:
+    #     print("Error: Server did not return PersistentPublicKey")
+    #     exit(1)
+    
+    # pubkey_b64 = resp2_data["PersistentPublicKey"]
+    
+    # # Convert base64 raw key bytes to cryptography RSA key
+    # pubkey_bytes = base64.b64decode(pubkey_b64)
+    # modulus = int.from_bytes(pubkey_bytes, byteorder='big')
+    # exponent = 65537  # Default RSA exponent
+    
+    # # Create RSA public key
+    # rsa_public_numbers = RSAPublicNumbers(e=exponent, n=modulus)
+    # pers_pubkey = rsa_public_numbers.public_key()
+    
+    # # Encrypt the secret data (replace with your actual secret data)
+    # secret_plain = b"87"  # Example: grade as bytes
+    # enc_secret = rsa_oaep_b64(pers_pubkey, secret_plain)
+    
+    # # Send SecretInfo with username and encrypted data
+    # params_si = {
+    #     "User": unique_username,  # Use the actual username we generated
+    #     "EncData": enc_secret
+    # }
+    # resp3 = requests.get(f"{SERVER_URL}/SecretInfo", params=params_si)
+    # print("Server /SecretInfo response:", resp3.json())
