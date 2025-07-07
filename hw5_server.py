@@ -387,7 +387,76 @@ def SecretInfo():
 
 @app.route('/ForgotKey', methods=['GET'])
 def ForgotKey():
-    return jsonify({"Message": "RegisterUserSuccess"})
+    """Recover a user's persistent public key after it was lost on the client.
+       Input (GET params):
+           TmpUser   - the temporary username created in ClientHello
+           EncUser   - base-64 of RSA-OAEP(SHA-256)-encrypted real username
+           EncPass   - base-64 of RSA-OAEP(SHA-256)-encrypted password
+       Output (on success):
+           { "Message": "RegisterUserSuccess",
+             "PersistentPublicKey": <base-64 raw modulus of RSA key> }
+    """
+    tmp_user = request.args.get("TmpUser")
+    enc_user_b64 = request.args.get("EncUser")
+    enc_pass_b64 = request.args.get("EncPass")
+
+    # -------- basic checks --------
+    if not tmp_user or not enc_user_b64 or not enc_pass_b64:
+        return jsonify({"Error": "Missing parameters"}), 400
+    if tmp_user not in TMP_USERS:
+        return jsonify({"Error": "Unknown TmpUser"}), 400
+
+    # -------- recreate the temporary TPM key used for encryption --------
+    temp_template = TMP_USERS[tmp_user]["temp_template"]
+    try:
+        tpm = ESAPI()
+        temp_handle, *_ = tpm.create_primary(
+            in_sensitive=TPM2B_SENSITIVE_CREATE(),
+            in_public=temp_template,
+            primary_handle=ESYS_TR.OWNER
+        )
+
+        # decrypt username
+        plain_user = tpm.rsa_decrypt(
+            temp_handle,
+            base64.b64decode(enc_user_b64),
+            in_scheme=TPMT_RSA_DECRYPT(
+                scheme=TPM2_ALG.OAEP,
+                details=TPMU_ASYM_SCHEME(oaep={"hashAlg": TPM2_ALG.SHA256})
+            ),
+            label=None
+        )
+        # decrypt password
+        plain_pass = tpm.rsa_decrypt(
+            temp_handle,
+            base64.b64decode(enc_pass_b64),
+            in_scheme=TPMT_RSA_DECRYPT(
+                scheme=TPM2_ALG.OAEP,
+                details=TPMU_ASYM_SCHEME(oaep={"hashAlg": TPM2_ALG.SHA256})
+            ),
+            label=None
+        )
+        # done with the handle
+        tpm.flush_context(temp_handle)
+    except Exception as e:
+        print("ForgotKey decrypt failed:", e)
+        return jsonify({"Error": "Decrypt failed"}), 400
+
+    username = bytes(plain_user).decode()
+    password = bytes(plain_pass).decode()
+
+    # -------- look up persistent record & verify password --------
+    record = USER_DB.get(username)
+    if record is None:
+        return jsonify({"Error": "Unknown user"}), 404
+    if record["password"] != password:
+        return jsonify({"Error": "Bad credentials"}), 403
+
+    # -------- success --------
+    return jsonify({
+        "Message": "RegisterUserSuccess",
+        "PersistentPublicKey": record["pubkey_pem"]
+    })
 
 @app.route('/ReceiveResult', methods=['GET'])
 def ReceiveResult():

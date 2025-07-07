@@ -44,6 +44,26 @@ def rsa_oaep_b64(pubkey, raw: bytes) -> str:
     )
     return base64.b64encode(cipher).decode('utf-8')
 
+def forgot_key(username: str, password: str):
+    """Run a fresh ClientHello and then ForgotKey to recover the long-term key."""
+    tmp_user = generate_tmp_user()
+
+    # 1. ClientHello → get new temporary RSA key
+    hello = requests.get(f"{SERVER_URL}/ClientHello",
+                         params={"TmpUser": tmp_user}).json()
+    tmp_pub = int.from_bytes(base64.b64decode(hello["TmpPublicKey"]), "big")
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+    tmp_pubkey = RSAPublicNumbers(e=65537, n=tmp_pub).public_key()
+
+    # 2. ForgotKey
+    params = {
+        "TmpUser":  tmp_user,
+        "EncUser":  rsa_oaep_b64(tmp_pubkey, username.encode()),
+        "EncPass":  rsa_oaep_b64(tmp_pubkey, password.encode()),
+    }
+    r = requests.get(f"{SERVER_URL}/ForgotKey", params=params)
+    print("Server /ForgotKey response:", r.json())
+
 if __name__ == '__main__':
     # --- Stage 1: ClientHello ---
     resp = requests.get(f"{SERVER_URL}/ClientHello", params={"TmpUser": TMP_USER})
@@ -112,7 +132,7 @@ if __name__ == '__main__':
     pers_pubkey = rsa_public_numbers.public_key()
     
     # Encrypt the secret data (replace with your actual secret data)
-    secret_plain = b"87"  # Example: grade as bytes
+    secret_plain = b"87"  # TODO: what should be here?
     enc_secret = rsa_oaep_b64(pers_pubkey, secret_plain)
     
     # Send SecretInfo with username and encrypted data
@@ -122,3 +142,7 @@ if __name__ == '__main__':
     }
     resp3 = requests.get(f"{SERVER_URL}/SecretInfo", params=params_si)
     print("Server /SecretInfo response:", resp3.json())
+    
+    # --- Stage 4: ForgotKey (simulate key recovery) ---
+    print("\n--- Simulating key recovery with ForgotKey ---")
+    forgot_key(unique_username, unique_password)
