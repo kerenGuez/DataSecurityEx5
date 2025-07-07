@@ -143,10 +143,13 @@ def ClientHello():
         public_key_pem = base64.b64encode(pubkey_bytes).decode()
 
         # 4) Store user data in memory
-        TMP_USERS[TmpUser]['tpm_handle'] = signing_handle
         TMP_USERS[TmpUser]['temp_template'] = temp_template  # Store the template to recreate the key
 
-        # 5) Send back the ServerHello exactly as the spec requires
+        # 5) Clean up TPM handles to free up transient object space
+        tpm_context.flush_context(signing_handle)
+        tpm_context.flush_context(temp_handle)
+
+        # 6) Send back the ServerHello exactly as the spec requires
         return jsonify({
             "TMPUser":        TmpUser,
             "Quote":          quote_b64,
@@ -242,6 +245,9 @@ def RegisterUser():
         tpm_context.flush_context(temp_handle)
         
         print(f"Decrypted - User: {username}, Pass: {password}, Nonce: {nonce}")
+        
+        # Clean up the temporary user since registration is complete
+        del TMP_USERS[TmpUser]
         
         # Check if user already exists
         if username in USER_DB:
@@ -452,15 +458,104 @@ def ForgotKey():
     if record["password"] != password:
         return jsonify({"Error": "Bad credentials"}), 403
 
+    # Clean up the temporary user since ForgotKey is complete
+    del TMP_USERS[tmp_user]
+
     # -------- success --------
     return jsonify({
         "Message": "RegisterUserSuccess",
         "PersistentPublicKey": record["pubkey_pem"]
     })
 
-@app.route('/ReceiveResult', methods=['GET'])
-def ReceiveResult():
-    return jsonify({"Message": "ComputationResult"})
+def compute_mpc_result():
+    """Return (num_participants:int, average:float | None).
+    
+    A participant counts only once, even if they sent several values.
+    If no inputs were submitted yet, average is None.
+    """
+    values = []
+    for record in USER_DB.values():
+        vals = record.get("secret_data", [])   # every SecretInfo appends here
+        if vals:
+            # keep only the *last* value each user sent – per spec that's enough
+            values.append(float(vals[-1]))
+    if not values:
+        return 0, None
+    return len(values), sum(values) / len(values)
+
+@app.route('/GetResult', methods=['GET'])
+def GetResult():
+    """
+    Step 8 – client asks for the MPC outcome.
+    
+    Query parameters
+    ----------------
+    User     : plain-text username
+    EncPass  : base-64 of RSA-OAEP(SHA-256)-encrypted *password*
+               using the user's **persistent** public key
+    """
+    user = request.args.get("User")
+    enc_pass_b64 = request.args.get("EncPass")
+    if not user or not enc_pass_b64:
+        return jsonify({"Error": "Missing parameters"}), 400
+
+    record = USER_DB.get(user)
+    if record is None:
+        return jsonify({"Error": "Unknown user"}), 404
+
+    # 1  Decrypt the password with the persistent key
+    try:
+        cipher = base64.b64decode(enc_pass_b64)
+        tpm = ESAPI()
+        
+        # Recreate the persistent key using the same template and password
+        persistent_template = record.get("persistent_template")
+        password = record.get("password")
+        
+        # Recreate the password digest
+        password_digest = hashlib.sha256(password.encode('utf-8')).digest()
+        
+        # Recreate the persistent key
+        persistent_handle, _, _, _, _ = tpm.create_primary(
+            in_sensitive=TPM2B_SENSITIVE_CREATE(
+                sensitive=TPMS_SENSITIVE_CREATE(
+                    userAuth=TPM2B_AUTH(buffer=password_digest[:16])  # Use password as auth
+                )
+            ),
+            in_public=persistent_template,
+            primary_handle=ESYS_TR.OWNER
+        )
+
+        plain = tpm.rsa_decrypt(
+            persistent_handle,
+            cipher,
+            in_scheme=TPMT_RSA_DECRYPT(
+                scheme=TPM2_ALG.OAEP,
+                details=TPMU_ASYM_SCHEME(oaep={"hashAlg": TPM2_ALG.SHA256})
+            ),
+            label=None
+        )
+        supplied_password = bytes(plain).decode("utf-8")
+        
+        # Clean up the recreated handle
+        tpm.flush_context(persistent_handle)
+        
+    except Exception as e:
+        print("Password decryption failed:", e)
+        return jsonify({"Error": "Decrypt failed"}), 400
+
+    # 2  Verify password
+    if supplied_password != record["password"]:
+        return jsonify({"Error": "Bad credentials"}), 403
+
+    # 3  Compute the MPC outcome
+    num_participants, avg = compute_mpc_result()
+
+    return jsonify({
+        "Message":          "ComputationResult",
+        "NumParticipants":  num_participants,
+        "Result":           avg          # may be null if no data yet
+    })
 
 if __name__ == '__main__':
     # Initialize TPM transient limit before starting server

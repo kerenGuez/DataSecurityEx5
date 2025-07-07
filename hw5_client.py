@@ -64,6 +64,19 @@ def forgot_key(username: str, password: str):
     r = requests.get(f"{SERVER_URL}/ForgotKey", params=params)
     print("Server /ForgotKey response:", r.json())
 
+def get_result(username: str, password: str, persistent_pubkey):
+    """Stage 5: fetch MPC result."""
+    enc_pass = rsa_oaep_b64(persistent_pubkey, password.encode())
+
+    params = {
+        "User":    username,
+        "EncPass": enc_pass,
+    }
+    r = requests.get(f"{SERVER_URL}/GetResult", params=params)
+    r.raise_for_status()
+    answer = r.json()
+    print("Server /ComputationResult response:", answer)
+
 if __name__ == '__main__':
     # --- Stage 1: ClientHello ---
     resp = requests.get(f"{SERVER_URL}/ClientHello", params={"TmpUser": TMP_USER})
@@ -132,7 +145,7 @@ if __name__ == '__main__':
     pers_pubkey = rsa_public_numbers.public_key()
     
     # Encrypt the secret data (replace with your actual secret data)
-    secret_plain = b"87"  # TODO: what should be here?
+    secret_plain = str(random.randint(10, 100)).encode()  # TODO: what should be here?
     enc_secret = rsa_oaep_b64(pers_pubkey, secret_plain)
     
     # Send SecretInfo with username and encrypted data
@@ -146,3 +159,7 @@ if __name__ == '__main__':
     # --- Stage 4: ForgotKey (simulate key recovery) ---
     print("\n--- Simulating key recovery with ForgotKey ---")
     forgot_key(unique_username, unique_password)
+
+        # --- Stage 5: GetResult ---
+    print("\n--- Asking for the MPC outcome with GetResult ---")
+    get_result(unique_username, unique_password, pers_pubkey)
