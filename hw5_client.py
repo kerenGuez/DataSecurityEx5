@@ -54,6 +54,7 @@ if __name__ == '__main__':
 
     # We store the quote, but do _not_ compare it per the TA’s Q&A
     quote_b64 = data["Quote"]
+    print("quote_b64", quote_b64)
 
     # --- Stage 2 stub: RegisterUser ---
     params = {

@@ -23,39 +23,67 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.asymmetric.padding import PSS
 
+import tpm2_pytss
+from tpm2_pytss import *
 from collections import defaultdict
 
 TMP_USERS = defaultdict(dict)
 
 app = Flask(__name__)
 
-def _create_temp_rsa_key():
-    """Create a temporary 2048-bit RSA key for testing (software-based)."""
-    try:
-        # Create a software RSA key
-        private_key = rsa.generate_private_key(
-            public_exponent=65537,
-            key_size=2048,
-            backend=default_backend()
-        )
-        public_key = private_key.public_key()
-        
-        # Extract n and e
-        public_numbers = public_key.public_numbers()
-        n = public_numbers.n.to_bytes((public_numbers.n.bit_length() + 7) // 8, 'big')
-        e = public_numbers.e
-        
-        # Store the private key for later decryption
-        return "software_key", n, e, private_key
-        
-    except Exception as e:
-        print(f"RSA key generation failed: {e}")
-        raise
+def create_rsa_template(signing=True) -> TPM2B_PUBLIC:
+    object_attrs = (
+        TPMA_OBJECT.USERWITHAUTH |
+        TPMA_OBJECT.SENSITIVEDATAORIGIN
+    )
+    if signing:
+        object_attrs |= TPMA_OBJECT.SIGN_ENCRYPT
+    else:
+        object_attrs |= TPMA_OBJECT.DECRYPT
 
-def _quote_pcrs_0_23():
-    """Produce a dummy quote for testing."""
-    # Return a dummy quote for testing purposes
-    return base64.b64encode(b"dummy_quote_for_testing_pcrs_0_23").decode("utf-8")
+    rsa_scheme = TPMT_RSA_SCHEME(scheme=TPM2_ALG.NULL)
+    if signing:
+        rsa_scheme = TPMT_RSA_SCHEME(
+            scheme=TPM2_ALG.RSASSA,
+            details=TPMU_ASYM_SCHEME(rsassa={"hashAlg": TPM2_ALG.SHA256})
+        )
+
+    return TPM2B_PUBLIC(
+        publicArea=TPMT_PUBLIC(
+            type=TPM2_ALG.RSA,
+            nameAlg=TPM2_ALG.SHA256,
+            objectAttributes=object_attrs,
+            parameters=TPMU_PUBLIC_PARMS(
+                rsaDetail=TPMS_RSA_PARMS(
+                    symmetric=TPMT_SYM_DEF_OBJECT(algorithm=TPM2_ALG.NULL),
+                    scheme=rsa_scheme,
+                    keyBits=2048,
+                    exponent=0
+                )
+            ),
+            unique=TPMU_PUBLIC_ID(rsa=TPM2B_PUBLIC_KEY_RSA(buffer=b""))
+        )
+    )
+
+
+def build_full_pcr_selection():
+    """Build PCR selection for PCRs 0-23"""
+    return TPML_PCR_SELECTION.parse("sha256:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23")
+
+def generate_quote(esys: ESAPI, signing_handle: ESYS_TR) -> str:
+    sig_scheme = TPMT_SIG_SCHEME(
+        scheme=TPM2_ALG.RSASSA,
+        details=TPMU_SIG_SCHEME(rsassa={"hashAlg": TPM2_ALG.SHA256})
+    )
+    pcr_selection = build_full_pcr_selection()
+    qualifying_data = TPM2B_DATA(buffer=b"")
+    quote, _ = esys.quote(
+        sign_handle=signing_handle,
+        qualifying_data=qualifying_data,
+        in_scheme=sig_scheme,
+        pcr_select=pcr_selection
+    )
+    return base64.b64encode(bytes(quote)).decode('utf-8')
 
 @app.route('/ClientHello', methods=['GET'])
 def ClientHello():
@@ -64,23 +92,45 @@ def ClientHello():
         return jsonify({"Error": "TmpUser missing"}), 400
 
     try:
-        # 1) Create the temp RSA key
-        handle, n, e, private_key = _create_temp_rsa_key()
+        # Initialize TPM context
+        tpm_context = ESAPI()
+        
+        # 1) Create TPM signing key for quote generation
+        signing_template = create_rsa_template(signing=True)
+        signing_handle, _, _, _, _ = tpm_context.create_primary(
+            in_sensitive=TPM2B_SENSITIVE_CREATE(),
+            in_public=signing_template,
+            primary_handle=ESYS_TR.OWNER
+        )
+        
+        # 2) Generate TPM quote using your existing function
+        quote_b64 = generate_quote(tpm_context, signing_handle)
+        
+        # 3) Create temporary RSA key pair for client communication
+        temp_private_key = rsa.generate_private_key(
+            public_exponent=65537,
+            key_size=2048,
+        )
+        
+        # Get public key components
+        public_key = temp_private_key.public_key()
+        n = public_key.public_numbers().n
+        e = public_key.public_numbers().e
+        
+        # Convert n to bytes for base64 encoding
+        n_bytes = n.to_bytes((n.bit_length() + 7) // 8, byteorder='big')
 
-        # 2) Quote PCRs 0–23 (dummy for testing)
-        quote_b64 = _quote_pcrs_0_23()
-
-        # 3) Store handle and private key in memory for the next call
-        TMP_USERS[TmpUser]['handle'] = handle
-        TMP_USERS[TmpUser]['n'] = n
+        # 4) Store user data in memory
+        TMP_USERS[TmpUser]['tpm_handle'] = signing_handle
+        TMP_USERS[TmpUser]['n'] = n_bytes
         TMP_USERS[TmpUser]['e'] = e
-        TMP_USERS[TmpUser]['private_key'] = private_key
+        TMP_USERS[TmpUser]['private_key'] = temp_private_key
 
-        # 4) Send back the ServerHello exactly as the spec requires
+        # 5) Send back the ServerHello exactly as the spec requires
         return jsonify({
             "TMPUser":        TmpUser,
             "Quote":          quote_b64,
-            "TmpPublicKey_n": base64.b64encode(n).decode("utf-8"),
+            "TmpPublicKey_n": base64.b64encode(n_bytes).decode("utf-8"),
             "TmpPublicKey_e": str(e),
         })
 
