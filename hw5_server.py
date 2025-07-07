@@ -297,7 +297,8 @@ def RegisterUser():
             "password": password,  # Stored in plain text for ForgotKey identification
             "nonce": nonce,        # For replay attack prevention
             "persistent_handle": persistent_handle,
-            "pubkey_pem": pubkey_pem
+            "pubkey_pem": pubkey_pem,
+            "persistent_template": persistent_template  # Store template to recreate key
         }
 
         print(f"User {username} registered successfully with persistent handle {persistent_handle}")
@@ -313,59 +314,76 @@ def RegisterUser():
 
 @app.route('/SecretInfo', methods=['GET'])
 def SecretInfo():
-    # user = request.args.get("User")
-    # enc_data_b = request.args.get("EncData")
+    user = request.args.get("User")
+    enc_data_b = request.args.get("EncData")
     
-    # # Sanity checks
-    # if not user or not enc_data_b:
-    #     return jsonify({"Error": "Missing User or EncData"}), 400
+    # Sanity checks
+    if not user or not enc_data_b:
+        return jsonify({"Error": "Missing User or EncData"}), 400
     
-    # if user not in USER_DB:
-    #     return jsonify({"Error": "Unknown user"}), 404
+    if user not in USER_DB:
+        return jsonify({"Error": "Unknown user"}), 404
     
-    # try:
-    #     # Get the encrypted data
-    #     cipher = base64.b64decode(enc_data_b)
+    try:
+        # Get the encrypted data
+        cipher = base64.b64decode(enc_data_b)
         
-    #     # Get the TPM persistent handle
-    #     user_data = USER_DB[user]
-    #     persistent_handle = user_data.get("persistent_handle")
+        # Get the TPM persistent template and password from user data
+        user_data = USER_DB[user]
+        persistent_template = user_data.get("persistent_template")
+        password = user_data.get("password")
         
-    #     # Decrypt using TPM persistent key
-    #     try:
-    #         tpm_context = ESAPI()
-    #         # Load the persistent key using the handle
-    #         key_tr = tpm_context.load(ESYS_TR.OWNER, None, persistent_handle, None)
+        # Recreate the persistent key using the same template and password
+        try:
+            tpm_context = ESAPI()
             
-    #         plain = tpm_context.rsa_decrypt(
-    #             key_tr,
-    #             cipher,
-    #             in_scheme=TPMT_RSA_DECRYPT(
-    #                 scheme=TPM2_ALG.OAEP,
-    #                 details=TPMU_ASYM_SCHEME(oaep={"hashAlg": TPM2_ALG.SHA256})
-    #             ),
-    #             label=None
-    #         )
-    #         tpm_context.flush_context(key_tr)
-    #     except Exception as tpm_error:
-    #         print(f"TPM decryption failed: {tpm_error}")
-    #         return jsonify({"Error": "Decryption failed"}), 400
+            # Recreate the password digest
+            password_digest = hashlib.sha256(password.encode('utf-8')).digest()
+            
+            # Recreate the persistent key
+            persistent_handle, _, _, _, _ = tpm_context.create_primary(
+                in_sensitive=TPM2B_SENSITIVE_CREATE(
+                    sensitive=TPMS_SENSITIVE_CREATE(
+                        userAuth=TPM2B_AUTH(buffer=password_digest[:16])  # Use password as auth
+                    )
+                ),
+                in_public=persistent_template,
+                primary_handle=ESYS_TR.OWNER
+            )
+            
+            # Decrypt using the recreated key
+            plain = tpm_context.rsa_decrypt(
+                persistent_handle,
+                cipher,
+                in_scheme=TPMT_RSA_DECRYPT(
+                    scheme=TPM2_ALG.OAEP,
+                    details=TPMU_ASYM_SCHEME(oaep={"hashAlg": TPM2_ALG.SHA256})
+                ),
+                label=None
+            )
+            
+            # Clean up the recreated handle
+            tpm_context.flush_context(persistent_handle)
+            
+        except Exception as tpm_error:
+            print(f"TPM decryption failed: {tpm_error}")
+            return jsonify({"Error": "Decryption failed"}), 400
         
-    #     # Convert TPM data to bytes and decode
-    #     secret_data = bytes(plain).decode('utf-8')
-    #     print(f"Decrypted secret data for user {user}: {secret_data}")
+        # Convert TPM data to bytes and decode
+        secret_data = bytes(plain).decode('utf-8')
+        print(f"Decrypted secret data for user {user}: {secret_data}")
         
-    #     # Store the secret data in the database
-    #     if "secret_data" not in user_data:
-    #         user_data["secret_data"] = []
-    #     user_data["secret_data"].append(secret_data)
+        # Store the secret data in the database
+        if "secret_data" not in user_data:
+            user_data["secret_data"] = []
+        user_data["secret_data"].append(secret_data)
         
-    return jsonify({"Message": "DataReceived"})
+        return jsonify({"Message": "DataReceived"})
         
-    # except Exception as e:
-    #     print(f"Decryption error for user {user}: {e}")
-    #     # Per spec: "otherwise – do nothing" (silent failure)
-    # return jsonify({"Error": "Decryption failed"}), 400
+    except Exception as e:
+        print(f"Decryption error for user {user}: {e}")
+        # Per spec: "otherwise – do nothing" (silent failure)
+    return jsonify({"Error": "Decryption failed"}), 400
 
 @app.route('/ForgotKey', methods=['GET'])
 def ForgotKey():

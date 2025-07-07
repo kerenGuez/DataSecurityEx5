@@ -96,29 +96,29 @@ if __name__ == '__main__':
     
     # --- Stage 3: SecretInfo ---
     # Get the persistent public key from the registration response
-    # if "PersistentPublicKey" not in resp2_data:
-    #     print("Error: Server did not return PersistentPublicKey")
-    #     exit(1)
+    if "PersistentPublicKey" not in resp2_data:
+        print("Error: Server did not return PersistentPublicKey")
+        exit(1)
     
-    # pubkey_b64 = resp2_data["PersistentPublicKey"]
+    pubkey_b64 = resp2_data["PersistentPublicKey"]
     
-    # # Convert base64 raw key bytes to cryptography RSA key
-    # pubkey_bytes = base64.b64decode(pubkey_b64)
-    # modulus = int.from_bytes(pubkey_bytes, byteorder='big')
-    # exponent = 65537  # Default RSA exponent
+    # Convert base64 raw key bytes to cryptography RSA key
+    pubkey_bytes = base64.b64decode(pubkey_b64)
+    modulus = int.from_bytes(pubkey_bytes, byteorder='big')
+    exponent = 65537  # Default RSA exponent
     
-    # # Create RSA public key
-    # rsa_public_numbers = RSAPublicNumbers(e=exponent, n=modulus)
-    # pers_pubkey = rsa_public_numbers.public_key()
+    # Create RSA public key
+    rsa_public_numbers = RSAPublicNumbers(e=exponent, n=modulus)
+    pers_pubkey = rsa_public_numbers.public_key()
     
-    # # Encrypt the secret data (replace with your actual secret data)
-    # secret_plain = b"87"  # Example: grade as bytes
-    # enc_secret = rsa_oaep_b64(pers_pubkey, secret_plain)
+    # Encrypt the secret data (replace with your actual secret data)
+    secret_plain = b"87"  # Example: grade as bytes
+    enc_secret = rsa_oaep_b64(pers_pubkey, secret_plain)
     
-    # # Send SecretInfo with username and encrypted data
-    # params_si = {
-    #     "User": unique_username,  # Use the actual username we generated
-    #     "EncData": enc_secret
-    # }
-    # resp3 = requests.get(f"{SERVER_URL}/SecretInfo", params=params_si)
-    # print("Server /SecretInfo response:", resp3.json())
+    # Send SecretInfo with username and encrypted data
+    params_si = {
+        "User": unique_username,  # Use the actual username we generated
+        "EncData": enc_secret
+    }
+    resp3 = requests.get(f"{SERVER_URL}/SecretInfo", params=params_si)
+    print("Server /SecretInfo response:", resp3.json())
