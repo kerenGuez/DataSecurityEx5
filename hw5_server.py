@@ -5,11 +5,21 @@ import os
 import logging as log
 ################ GENERAL IMPORT PART ################
 import base64
+import hashlib
 #import pytest
 
 import tpm2_pytss
 from tpm2_pytss import *
 from collections import defaultdict
+
+# Color constants for beautiful output
+RESET   = "\033[0m"
+BOLD    = "\033[1m"
+CYAN    = "\033[1;36m"
+GREEN   = "\033[1;32m"
+YELLOW  = "\033[1;33m"
+MAGENTA = "\033[1;35m"
+RED     = "\033[1;31m"
 
 TMP_USERS = defaultdict(dict)
 MAX_TMP_USERS = None  # Will be set by querying TPM
@@ -39,7 +49,6 @@ def get_tpm_transient_limit():
         tpm_context = ESAPI()
         caps = tpm_context.get_capability(TPM2_CAP.TPM_PROPERTIES, TPM2_PT_HR.TRANSIENT_MIN, 1)
         max_transient_objects = caps[1].data.tpmProperties[0].value
-        print("TPM min transient objects (user limit):", max_transient_objects)
         MAX_TMP_USERS = max_transient_objects
         return True
     except Exception as e:
@@ -49,7 +58,7 @@ def get_tpm_transient_limit():
         return False
 
 
-def build_rsa_key_spec(is_signing_key=False) -> TPM2B_PUBLIC:
+def build_rsa_key_spec(is_signing_key=False, exponent=0) -> TPM2B_PUBLIC:
     """Construct RSA key specification with appropriate attributes and scheme"""
     key_flags = TPMA_OBJECT.SENSITIVEDATAORIGIN | TPMA_OBJECT.USERWITHAUTH
     
@@ -75,7 +84,7 @@ def build_rsa_key_spec(is_signing_key=False) -> TPM2B_PUBLIC:
                     symmetric=TPMT_SYM_DEF_OBJECT(algorithm=TPM2_ALG.NULL),
                     scheme=key_scheme,
                     keyBits=2048,
-                    exponent=0
+                    exponent=exponent      # <── KEY DIFFERENCE
                 )
             ),
             unique=TPMU_PUBLIC_ID(rsa=TPM2B_PUBLIC_KEY_RSA(buffer=b""))
@@ -131,6 +140,11 @@ def ClientHello():
     if TmpUser in TMP_USERS:
         return jsonify({"Error": "TmpUser already exists"}), 409
 
+    # Skip printing for test_connection requests
+    if TmpUser != "test_connection":
+        print(f"\n{CYAN}[1. ClientHello] from {TmpUser}{RESET}")
+        print(f"   Creating TPM signing key & temporary key...")
+    
     try:
         # Initialize TPM context
         tpm_context = ESAPI()
@@ -147,7 +161,7 @@ def ClientHello():
         quote_b64 = create_tpm_attestation_quote(tpm_context, signing_handle)
         
         # 3) Create temporary TPM key pair for client communication
-        temp_template = build_rsa_key_spec(is_signing_key=False) 
+        temp_template = build_rsa_key_spec(is_signing_key=False, exponent=0)  # implicit 65537
         temp_handle, _, _, _, _ = tpm_context.create_primary(
             in_sensitive=TPM2B_SENSITIVE_CREATE(),
             in_public=temp_template,
@@ -167,6 +181,10 @@ def ClientHello():
         tpm_context.flush_context(signing_handle)
         tpm_context.flush_context(temp_handle)
 
+        # Skip printing for test_connection requests
+        if TmpUser != "test_connection":
+            print(f"\n{GREEN}[2. ServerHello] TPM Quote & TmpKey generated{RESET}")
+        
         # 6) Send back the ServerHello exactly as the spec requires
         return jsonify({
             "TMPUser":        TmpUser,
@@ -261,7 +279,8 @@ def RegisterUser():
         # Clean up the temporary TPM handle
         tpm_context.flush_context(temp_handle)
         
-        print(f"Decrypted - User: {username}, Pass: {password}, Nonce: {nonce}")
+        print(f"\n{CYAN}[3. RegisterUser] TPM Decryption Complete{RESET}")
+        print(f"   User: {username} | Pass: {password[:4]}*** | Nonce: {nonce[:4]}***")
         
         # Clean up the temporary user since registration is complete
         del TMP_USERS[TmpUser]
@@ -273,7 +292,7 @@ def RegisterUser():
         # Create asymmetric key pair identified with the password and stored in TPM
         try:
             tpm_context = ESAPI()             
-            persistent_template = build_rsa_key_spec(is_signing_key=False)  # For encryption/decryption
+            persistent_template = build_rsa_key_spec(is_signing_key=False, exponent=65537)  # explicit 65537
             
             try:
                 # Create primary key under OWNER hierarchy
@@ -307,7 +326,8 @@ def RegisterUser():
             "persistent_template": persistent_template  # Store template to recreate key
         }
 
-        print(f"User {username} registered successfully with fixed public key")
+        print(f"\n{GREEN}[4. RegisterUserSuccess] Fixed TPM Key Created{RESET}")
+        print(f"   User: {username} registered with persistent TPM key")
         
         return jsonify({
             "Message": "RegisterUserSuccess",
@@ -370,13 +390,15 @@ def SecretInfo():
             return Response(status=204)
         
         secret_data = bytes(plain).decode('utf-8')
-        print(f"Decrypted secret data for user {user}: {secret_data}")
+        print(f"\n{CYAN}[5. SecretInfo] TPM Decryption Complete{RESET}")
+        print(f"   User: {user} | SecretData: {secret_data}")
         
         # Store the secret data in the database
         if "secret_data" not in user_data:
             user_data["secret_data"] = []
         user_data["secret_data"].append(secret_data)
         
+        print(f"\n{GREEN}[6. DataReceived] Secret stored for MPC{RESET}")
         return jsonify({"Message": "DataReceived"})
         
     except Exception as e:
@@ -396,17 +418,19 @@ def ForgotKey():
     if tmp_user not in TMP_USERS:
         return jsonify({"Error": "Unknown TmpUser"}), 400
 
+    # Get the temporary key template from stored user data
     temp_template = TMP_USERS[tmp_user]["temp_template"]
     try:
-        tpm = ESAPI()
-        temp_handle, *_ = tpm.create_primary(
+        # Create new TPM context and recreate the temporary key
+        tpm_context = ESAPI()
+        temp_handle, _, _, _, _ = tpm_context.create_primary(
             in_sensitive=TPM2B_SENSITIVE_CREATE(),
             in_public=temp_template,
             primary_handle=ESYS_TR.OWNER
         )
 
-        # decrypt username
-        plain_user = tpm.rsa_decrypt(
+        # Decrypt username using the temporary key's private key
+        plain_user = tpm_context.rsa_decrypt(
             temp_handle,
             base64.b64decode(enc_user_b64),
             in_scheme=TPMT_RSA_DECRYPT(
@@ -415,8 +439,8 @@ def ForgotKey():
             ),
             label=None
         )
-        # decrypt password
-        plain_pass = tpm.rsa_decrypt(
+        # Decrypt password using the temporary key's private key
+        plain_pass = tpm_context.rsa_decrypt(
             temp_handle,
             base64.b64decode(enc_pass_b64),
             in_scheme=TPMT_RSA_DECRYPT(
@@ -425,7 +449,7 @@ def ForgotKey():
             ),
             label=None
         )
-        tpm.flush_context(temp_handle)
+        tpm_context.flush_context(temp_handle)
     except Exception as e:
         print("ForgotKey decrypt failed:", e)
         return jsonify({"Error": "Decrypt failed"}), 400
@@ -433,14 +457,18 @@ def ForgotKey():
     username = bytes(plain_user).decode()
     password = bytes(plain_pass).decode()
 
+    # Find the matching user and compare the stored password
     record = USER_DB.get(username)
     if record is None:
         return jsonify({"Error": "Unknown user"}), 404
     if record["password"] != password:
         return jsonify({"Error": "Bad credentials"}), 403
 
+    print(f"\n{YELLOW}[7. ForgotKey] TPM Key Recovery{RESET}")
+    print(f"   User: {username} | Password verified")
     del TMP_USERS[tmp_user]
 
+    # Send RegisterUserSuccess with the fixed public key stored in non-volatile memory
     return jsonify({
         "Message": "RegisterUserSuccess",
         "FixedPublicKey": record["pubkey_b64"]
@@ -514,19 +542,27 @@ def GetResult():
     if supplied_password != record["password"]:
         return jsonify({"Error": "Bad credentials"}), 403
 
+    print(f"\n{MAGENTA}[8. GetResult] Computing MPC Result{RESET}")
+    print(f"   User: {user} | Password verified")
+
     # 3  Compute the MPC outcome
     num_participants, avg = compute_mpc_result()
 
+    print(f"\n{MAGENTA}[9. ComputationResult] MPC Complete{RESET}")
+    print(f"   Participants: {num_participants} | Average: {avg}")
+
     return jsonify({
-        "Message":          "ComputationResult",
-        "NumParticipants":  num_participants,
-        "Result":           avg          # may be null if no data yet
+        "NumParticipants": num_participants,
+        "Result": avg          # may be null if no data yet
     })
 
 
 if __name__ == '__main__':
+    
     # Initialize TPM transient limit before starting server
     if not get_tpm_transient_limit():
         print("Warning: Using fallback TPM transient limit of 10")
+    
+    print(f"\n{YELLOW}Starting server on port 5000...{RESET}\n")
        
     app.run(host='0.0.0.0', port=5000)

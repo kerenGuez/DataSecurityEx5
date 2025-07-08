@@ -3,11 +3,19 @@ import base64
 import json
 import uuid
 import random
+import hashlib
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
 
+RESET   = "\033[0m"
+BOLD    = "\033[1m"
+CYAN    = "\033[1;36m"
+GREEN   = "\033[1;32m"
+YELLOW  = "\033[1;33m"
+MAGENTA = "\033[1;35m"
+RED     = "\033[1;31m"
 
 SERVER_URL = 'http://127.0.0.1:5000'
 
@@ -51,7 +59,6 @@ def client_hello(tmp_user: str):
 
 def server_hello_verification(data, tmp_user: str):
     """Response to the client's ClientHello message. The server response contains the temporary public key along with a quote."""
-    print("Server /ServerHello response:", data)
     assert data["TMPUser"] == tmp_user     # verify ServerHello response with TMPUser echo
 
     tmp_public_key_bytes = base64.b64decode(data["TmpPublicKey"])
@@ -79,8 +86,6 @@ def register_user(tmp_user: str, tmp_public_key, username: str, password: str, n
 
 def register_user_success_handling(resp_data):
     """Message confirming successful user registration and sending the public key to the client."""
-    print("Server /RegisterUser response:", resp_data)
-    
     if "Error" in resp_data:
         print(f"Registration failed: {resp_data['Error']}")
         return None
@@ -113,30 +118,25 @@ def secret_info(username: str, pers_pubkey, secret_data: bytes):
     resp.raise_for_status()
     return resp.json()
 
-def data_received_handling(resp_data):
-    """Server side: Acknowledgment of receipt of the secret data."""
-    print("Server /SecretInfo response:", resp_data)
 
 def forgot_key(username: str, password: str):
     """
     A message that the client can send if it has crashed or lost its public key, allowing it to recover the key.
     Note: Before sending this message, the client must rerun the ServerHello-ClientHello exchange to obtain a new temporary public key.
     """
-    tmp_user = generate_tmp_user()
-
-    hello = requests.get(f"{SERVER_URL}/ClientHello",
-                         params={"TmpUser": tmp_user}).json()
-    tmp_pub = int.from_bytes(base64.b64decode(hello["TmpPublicKey"]), "big")
-    tmp_pubkey = RSAPublicNumbers(e=65537, n=tmp_pub).public_key()
-
+    # Step 1: Run new ClientHello-ServerHello exchange to get new temporary key
+    new_tmp_user = generate_tmp_user()
+    hello_data = client_hello(new_tmp_user)
+    new_tmp_public_key, _ = server_hello_verification(hello_data, new_tmp_user)
+    
+    # Step 2: Send ForgotKey using the new temporary key
     params = {
-        "TmpUser":  tmp_user,
-        "EncUser":  rsa_oaep_b64(tmp_pubkey, username.encode()),
-        "EncPass":  rsa_oaep_b64(tmp_pubkey, password.encode()),
+        "TmpUser":  new_tmp_user,
+        "EncUser":  rsa_oaep_b64(new_tmp_public_key, username.encode()),
+        "EncPass":  rsa_oaep_b64(new_tmp_public_key, password.encode()),
     }
     r = requests.get(f"{SERVER_URL}/ForgotKey", params=params)
     r.raise_for_status()
-    print("Server /ForgotKey response:", r.json())
     return r.json()
 
 def get_result(username: str, password: str, persistent_pubkey):
@@ -150,13 +150,12 @@ def get_result(username: str, password: str, persistent_pubkey):
     r = requests.get(f"{SERVER_URL}/GetResult", params=params)
     r.raise_for_status()
     answer = r.json()
-    print("Server /ComputationResult response:", answer)
     return answer
 
 
 if __name__ == '__main__':
     # Check server connectivity first
-    print(f"🔍 Checking server connectivity at {SERVER_URL}...")
+    print(f"\nChecking server connectivity at {SERVER_URL}...")
     if not check_server_connectivity():
         print("Server is not accessible!")
         exit(1)
@@ -165,39 +164,57 @@ if __name__ == '__main__':
     # Generate unique temporary username for this session
     TMP_USER = generate_tmp_user()
     
-    # Generate unique username, password, and random nonce for registration
+    # Step 1: ClientHello
+    data = client_hello(TMP_USER)
+    print(f"{CYAN}[1. ClientHello] -> Server{RESET}")
+    print(f"   TmpUser: {TMP_USER}")
+    
+    # Step 2: ServerHello verification 
+    tmp_public_key, quote_b64 = server_hello_verification(data, TMP_USER)
+    print(f"\n{GREEN}[2. ServerHello] TPM Quote & TMPUser & TmpPublicKey Received{RESET}")
+    print(f"   Quote: {quote_b64[:24]}...")
+    print(f"   TMPUser: {data['TMPUser']}")
+    print(f"   TmpPublicKey: {data['TmpPublicKey'][:24]}...")
+    
     unique_username = f"user_{uuid.uuid4().hex[:8]}"
     unique_password = f"pass_{uuid.uuid4().hex[:8]}"
-    random_nonce = str(uuid.uuid4().int)[:8]  # Random 8-digit number
-    
-    print(f"Generated - Username: {unique_username}, Password: {unique_password}, Nonce: {random_nonce}")
-    
-    # ClientHello
-    data = client_hello(TMP_USER)
-    
-    # ServerHello verification 
-    tmp_public_key, quote_b64 = server_hello_verification(data, TMP_USER)
-    
-    # RegisterUser 
+    random_nonce = str(uuid.uuid4().int)[:8]
+    print(f"\nGenerated: Username: {unique_username} | Password: {unique_password[:4]}*** | Nonce: {random_nonce[:4]}***")
+
+    # Step 3: RegisterUser 
     resp2_data = register_user(TMP_USER, tmp_public_key, unique_username, unique_password, random_nonce)
+    print(f"{CYAN}[3. RegisterUser] -> Server{RESET}")
+    print(f"   Encrypted: Username + Password + Nonce")
     
-    # RegisterUserSuccess handling 
+    # Step 4: RegisterUserSuccess handling 
     pers_pubkey = register_user_success_handling(resp2_data)
     if pers_pubkey is None:
         exit(1)
+    print(f"\n{GREEN}[4. RegisterUserSuccess] Fixed TPM Key Created{RESET}")
+    print(f"   FixedPubKey: {resp2_data['FixedPublicKey'][:24]}...")
     
-    # SecretInfo 
+    # Step 5: SecretInfo 
     secret_plain = str(random.randint(10, 100)).encode() 
     resp3_data = secret_info(unique_username, pers_pubkey, secret_plain)
+    print(f"\n{CYAN}[5. SecretInfo] -> Server{RESET}")
+    print(f"   SecretData: {secret_plain.decode()} (encrypted with FixedKey)")
+    # Step 6: DataReceived handling 
+    print(f"\n{GREEN}[6. DataReceived] Secret stored in TPM{RESET}")
     
-    # DataReceived handling 
-    data_received_handling(resp3_data)
-    
-    # ForgotKey (simulate key recovery) 
-    print("\nSimulating key recovery with ForgotKey")
-    forgot_key(unique_username, unique_password)
+    # Step 7: ForgotKey (simulate key recovery) 
+    print(f"\n{YELLOW}[7. ForgotKey] Testing Key Recovery{RESET}")
+    forgot_resp = forgot_key(unique_username, unique_password)
+    print(f"\n{GREEN}[7. ForgotKey] Key Recovered Successfully{RESET}")
+    print(f"   RecoveredKey: {forgot_resp['FixedPublicKey'][:24]}...")
 
-    # GetResult 
-    print("\nAsking for the MPC outcome with GetResult")
-    get_result(unique_username, unique_password, pers_pubkey)
+    # Step 8: GetResult 
+    print(f"\n{MAGENTA}[8. GetResult] -> Server{RESET}")
+    print(f"   Requesting MPC computation result...")
+    answer = get_result(unique_username, unique_password, pers_pubkey)
+    
+    # Step 9: ComputationResult
+    print(f"\n{MAGENTA}[9. ComputationResult] MPC Complete{RESET}")
+    print(f"   Participants: {answer['NumParticipants']}")
+    print(f"   Average: {answer['Result']}")
+    print(f"\n{BOLD}TPM Protocol Execution Complete!{RESET}")
     
