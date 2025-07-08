@@ -23,9 +23,6 @@ def extract_rsa_public_key(tpm_context, handle):
     try:
         pubkey_data = tpm_context.read_public(handle)
         rsa_unique = pubkey_data[0].publicArea.unique.rsa
-        
-        # Convert TPM RSA key modulus to base64 format for transmission
-        # Extract modulus and convert to base64
         modulus_bytes = bytes(rsa_unique.buffer)
         pubkey_b64 = base64.b64encode(modulus_bytes).decode()
         
@@ -54,20 +51,17 @@ def get_tpm_transient_limit():
 
 def build_rsa_key_spec(is_signing_key=False) -> TPM2B_PUBLIC:
     """Construct RSA key specification with appropriate attributes and scheme"""
-    # Initialize base object attributes
     key_flags = TPMA_OBJECT.SENSITIVEDATAORIGIN | TPMA_OBJECT.USERWITHAUTH
     
     # Add signing or decryption capability based on key type
     if is_signing_key:
         key_flags |= TPMA_OBJECT.SIGN_ENCRYPT
-        # Configure signing scheme for quote generation
         key_scheme = TPMT_RSA_SCHEME(
             scheme=TPM2_ALG.RSASSA,
             details=TPMU_ASYM_SCHEME(rsassa={"hashAlg": TPM2_ALG.SHA256})
         )
     else:
         key_flags |= TPMA_OBJECT.DECRYPT
-        # Use NULL scheme for encryption/decryption keys
         key_scheme = TPMT_RSA_SCHEME(scheme=TPM2_ALG.NULL)
 
     # Build the complete public key specification
@@ -153,18 +147,16 @@ def ClientHello():
         quote_b64 = create_tpm_attestation_quote(tpm_context, signing_handle)
         
         # 3) Create temporary TPM key pair for client communication
-        temp_template = build_rsa_key_spec(is_signing_key=False)  # For encryption/decryption
+        temp_template = build_rsa_key_spec(is_signing_key=False) 
         temp_handle, _, _, _, _ = tpm_context.create_primary(
             in_sensitive=TPM2B_SENSITIVE_CREATE(),
             in_public=temp_template,
             primary_handle=ESYS_TR.OWNER
         )
         
-        # Get public key from TPM
         pubkey_data = tpm_context.read_public(temp_handle)
         rsa_unique = pubkey_data[0].publicArea.unique.rsa
         
-        # Convert to base64 format (raw modulus)
         pubkey_bytes = bytes(rsa_unique.buffer)
         public_key_b64 = base64.b64encode(pubkey_bytes).decode()
 
@@ -280,16 +272,9 @@ def RegisterUser():
         
         # Create asymmetric key pair identified with the password and stored in TPM
         try:
-            # Initialize TPM context
-            tpm_context = ESAPI()
-            
-            # Create a template for persistent key (identified with password)
-            # Use password directly as auth (avoiding external crypto libraries)
-            
-            # Create template for persistent key
+            tpm_context = ESAPI()             
             persistent_template = build_rsa_key_spec(is_signing_key=False)  # For encryption/decryption
             
-            # Try to create persistent key in TPM
             try:
                 # Create primary key under OWNER hierarchy
                 persistent_handle, _, _, _, _ = tpm_context.create_primary(
@@ -302,10 +287,7 @@ def RegisterUser():
                     primary_handle=ESYS_TR.OWNER
                 )
                 
-                # Extract the public key using the improved function
-                pubkey_b64 = extract_rsa_public_key(tpm_context, persistent_handle)
-                
-                # Clean up the persistent handle to free up transient object space
+                pubkey_b64 = extract_rsa_public_key(tpm_context, persistent_handle)  
                 tpm_context.flush_context(persistent_handle)
                 
             except Exception as tpm_error:
@@ -317,7 +299,7 @@ def RegisterUser():
             print(f"Key creation failed: {key_error}")
             return jsonify({"Error": "Failed to create user key"}), 500
 
-        # Save authentication data and nonce (for replay attack prevention)
+        # Save authentication data and nonce
         USER_DB[username] = {
             "password": password,  # Stored in plain text for ForgotKey identification
             "nonce": nonce,        # For replay attack prevention
@@ -339,6 +321,7 @@ def RegisterUser():
 
 @app.route('/SecretInfo', methods=['GET'])
 def SecretInfo():
+    """Decrypt the secret data sent by the client."""
     user = request.args.get("User")
     enc_data_b = request.args.get("EncData")
     
@@ -361,8 +344,6 @@ def SecretInfo():
         # Recreate the persistent key using the same template and password
         try:
             tpm_context = ESAPI()
-            
-            # Recreate the persistent key using password directly as auth
             persistent_handle, _, _, _, _ = tpm_context.create_primary(
                 in_sensitive=TPM2B_SENSITIVE_CREATE(
                     sensitive=TPMS_SENSITIVE_CREATE(
@@ -371,9 +352,7 @@ def SecretInfo():
                 ),
                 in_public=persistent_template,
                 primary_handle=ESYS_TR.OWNER
-            )
-            
-            # Decrypt using the recreated key
+            )    
             plain = tpm_context.rsa_decrypt(
                 persistent_handle,
                 cipher,
@@ -384,15 +363,12 @@ def SecretInfo():
                 label=None
             )
             
-            # Clean up the recreated handle
             tpm_context.flush_context(persistent_handle)
             
         except Exception as tpm_error:
             print(f"TPM decryption failed: {tpm_error}")
-            # Per spec: "otherwise – do nothing" (silent failure)
-            return Response(status=204)  # No Content
+            return Response(status=204)
         
-        # Convert TPM data to bytes and decode
         secret_data = bytes(plain).decode('utf-8')
         print(f"Decrypted secret data for user {user}: {secret_data}")
         
@@ -405,32 +381,21 @@ def SecretInfo():
         
     except Exception as e:
         print(f"Decryption error for user {user}: {e}")
-        # Per spec: "otherwise – do nothing" (silent failure)
-        return Response(status=204)  # No Content
+        return Response(status=204) 
 
 
 @app.route('/ForgotKey', methods=['GET'])
 def ForgotKey():
-    """Recover a user's fixed public key after it was lost on the client.
-       Input (GET params):
-           TmpUser   - the temporary username created in ClientHello
-           EncUser   - base-64 of RSA-OAEP(SHA-256)-encrypted real username
-           EncPass   - base-64 of RSA-OAEP(SHA-256)-encrypted password
-       Output (on success):
-           { "Message": "RegisterUserSuccess",
-             "FixedPublicKey": <base-64 raw modulus of RSA key> }
-    """
+    """Recover a user's fixed public key after it was lost on the client."""
     tmp_user = request.args.get("TmpUser")
     enc_user_b64 = request.args.get("EncUser")
     enc_pass_b64 = request.args.get("EncPass")
 
-    # -------- basic checks --------
     if not tmp_user or not enc_user_b64 or not enc_pass_b64:
         return jsonify({"Error": "Missing parameters"}), 400
     if tmp_user not in TMP_USERS:
         return jsonify({"Error": "Unknown TmpUser"}), 400
 
-    # -------- recreate the temporary TPM key used for encryption --------
     temp_template = TMP_USERS[tmp_user]["temp_template"]
     try:
         tpm = ESAPI()
@@ -460,7 +425,6 @@ def ForgotKey():
             ),
             label=None
         )
-        # done with the handle
         tpm.flush_context(temp_handle)
     except Exception as e:
         print("ForgotKey decrypt failed:", e)
@@ -469,17 +433,14 @@ def ForgotKey():
     username = bytes(plain_user).decode()
     password = bytes(plain_pass).decode()
 
-    # -------- look up persistent record & verify password --------
     record = USER_DB.get(username)
     if record is None:
         return jsonify({"Error": "Unknown user"}), 404
     if record["password"] != password:
         return jsonify({"Error": "Bad credentials"}), 403
 
-    # Clean up the temporary user since ForgotKey is complete
     del TMP_USERS[tmp_user]
 
-    # -------- success --------
     return jsonify({
         "Message": "RegisterUserSuccess",
         "FixedPublicKey": record["pubkey_b64"]
@@ -488,15 +449,14 @@ def ForgotKey():
 
 def compute_mpc_result():
     """Return (num_participants:int, average:float | None).
-    
-    A participant counts only once, even if they sent several values.
-    If no inputs were submitted yet, average is None.
+        A participant counts only once, even if they sent several values.
+        If no inputs were submitted yet, average is None.
     """
     values = []
     for record in USER_DB.values():
         vals = record.get("secret_data", [])   # every SecretInfo appends here
         if vals:
-            # keep only the *last* value each user sent – per spec that's enough
+            # keep only the *last* value each user sent
             values.append(float(vals[-1]))
     if not values:
         return 0, None
@@ -505,15 +465,7 @@ def compute_mpc_result():
 
 @app.route('/GetResult', methods=['GET'])
 def GetResult():
-    """
-    Step 8 – client asks for the MPC outcome.
-    
-    Query parameters
-    ----------------
-    User     : plain-text username
-    EncPass  : base-64 of RSA-OAEP(SHA-256)-encrypted *password*
-               using the user's **persistent** public key
-    """
+    """client asks for the MPC outcome."""
     user = request.args.get("User")
     enc_pass_b64 = request.args.get("EncPass")
     if not user or not enc_pass_b64:
@@ -528,11 +480,9 @@ def GetResult():
         cipher = base64.b64decode(enc_pass_b64)
         tpm = ESAPI()
         
-        # Recreate the persistent key using the same template and password
         persistent_template = record.get("persistent_template")
         password = record.get("password")
         
-        # Recreate the persistent key using password directly as auth
         persistent_handle, _, _, _, _ = tpm.create_primary(
             in_sensitive=TPM2B_SENSITIVE_CREATE(
                 sensitive=TPMS_SENSITIVE_CREATE(
@@ -554,7 +504,6 @@ def GetResult():
         )
         supplied_password = bytes(plain).decode("utf-8")
         
-        # Clean up the recreated handle
         tpm.flush_context(persistent_handle)
         
     except Exception as e:
@@ -579,10 +528,5 @@ if __name__ == '__main__':
     # Initialize TPM transient limit before starting server
     if not get_tpm_transient_limit():
         print("Warning: Using fallback TPM transient limit of 10")
-    
-    # For Debugging
-    # debugpy.listen(("0.0.0.0", 5678))
-    # print("Waiting for debugger attach on port 5678...")
-    # debugpy.wait_for_client()
-    # debugpy.breakpoint() 
-    app.run(host='0.0.0.0', port=6000)
+       
+    app.run(host='0.0.0.0', port=5000)
