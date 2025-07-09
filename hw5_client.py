@@ -54,7 +54,12 @@ def rsa_oaep_b64(pubkey, raw: bytes) -> str:
 def client_hello(tmp_user: str):
     """The client sends a temporary username that will be used for initial identification."""
     resp = requests.get(f"{SERVER_URL}/ClientHello", params={"TmpUser": tmp_user})
-    resp.raise_for_status()
+    if resp.status_code != 200:
+        try:
+            print("Server error response:", resp.json())  # capture useful error
+        except Exception:
+            print("Server returned non-JSON error")
+        resp.raise_for_status()
     return resp.json()
 
 def server_hello_verification(data, tmp_user: str):
@@ -164,51 +169,39 @@ if __name__ == '__main__':
     
     # Step 1: ClientHello
     data = client_hello(TMP_USER)
-    print(f"{CYAN}[1. ClientHello] -> Server{RESET}")
-    print(f"   TmpUser: {TMP_USER}")
     
     # Step 2: ServerHello verification 
     tmp_public_key, quote_b64 = server_hello_verification(data, TMP_USER)
-    print(f"\n{GREEN}[2. ServerHello] TPM Quote & TMPUser & TmpPublicKey Received{RESET}")
-    print(f"   Quote: {quote_b64[:24]}...")
-    print(f"   TMPUser: {data['TMPUser']}")
-    print(f"   TmpPublicKey: {data['TmpPublicKey'][:24]}...")
+    print(f"{CYAN}Quote:{RESET} {quote_b64[:24]}...")
+    print(f"{CYAN}TmpPublicKey:{RESET} {data['TmpPublicKey'][:24]}...")
     
     unique_username = f"user_{uuid.uuid4().hex[:8]}"
     unique_password = f"pass_{uuid.uuid4().hex[:8]}"
     random_nonce = str(uuid.uuid4().int)[:8]
-    print(f"\nGenerated: Username: {unique_username} | Password: {unique_password[:4]}*** | Nonce: {random_nonce[:4]}***")
+    print(f"{YELLOW}Generated:{RESET} Username: {unique_username} | Password: {unique_password[:4]}*** | Nonce: {random_nonce[:4]}***")
 
     # Step 3: RegisterUser 
     resp2_data = register_user(TMP_USER, tmp_public_key, unique_username, unique_password, random_nonce)
-    print(f"{CYAN}[3. RegisterUser] -> Server{RESET}")    
+    
     # Step 4: RegisterUserSuccess handling 
     pers_pubkey = register_user_success_handling(resp2_data)
     if pers_pubkey is None:
         exit(1)
-    print(f"\n{GREEN}[4. RegisterUserSuccess] Fixed TPM Key Created{RESET}")
-    print(f"   FixedPubKey: {resp2_data['FixedPublicKey'][:24]}...")
+    print(f"{GREEN}FixedPubKey:{RESET} {resp2_data['FixedPublicKey'][:24]}...")
     
     # Step 5: SecretInfo 
     secret_plain = str(random.randint(10, 100)).encode() 
     resp3_data = secret_info(unique_username, pers_pubkey, secret_plain)
-    print(f"\n{CYAN}[5. SecretInfo] -> Server{RESET}")
-    print(f"   SecretData: {secret_plain.decode()}")
-    # Step 6: DataReceived handling 
-    print(f"\n{GREEN}[6. DataReceived]{RESET}")
+    print(f"{MAGENTA}SecretData:{RESET} {secret_plain.decode()}")
     
     # Step 7: ForgotKey (simulate key recovery) 
     forgot_resp = forgot_key(unique_username, unique_password)
-    print(f"\n{GREEN}[7. ForgotKey] Key Recovered Successfully{RESET}")
-    print(f"   RecoveredKey: {forgot_resp['FixedPublicKey'][:24]}...")
+    print(f"{GREEN}RecoveredKey:{RESET} {forgot_resp['FixedPublicKey'][:24]}...")
 
     # Step 8: GetResult 
-    print(f"\n{MAGENTA}[8. GetResult] -> Server{RESET}")
     answer = get_result(unique_username, unique_password, pers_pubkey)
     
     # Step 9: ComputationResult
-    print(f"\n{MAGENTA}[9. ComputationResult] MPC Complete{RESET}")
-    print(f"   Participants: {answer['NumParticipants']}")
-    print(f"   Average: {answer['Result']}")
-    print(f"\n{BOLD}TPM Protocol Execution Complete!{RESET}")
+    print(f"{CYAN}Participants:{RESET} {answer['NumParticipants']}")
+    print(f"{CYAN}Average:{RESET} {answer['Result']}")
     

@@ -7,6 +7,8 @@ import logging as log
 import base64
 import hashlib
 #import pytest
+import random
+import time
 
 import tpm2_pytss
 from tpm2_pytss import *
@@ -241,17 +243,23 @@ def ClientHello():
 
     # Skip printing for test_connection requests
     if TmpUser != "test_connection":
-        print(f"\n{CYAN}[1. ClientHello] from {TmpUser}{RESET}")
-        print(f"   Creating TPM signing key & temporary key...")
+        pass
     
     try:
         # Initialize TPM context
         tpm_context = ESAPI()
         
-        # 1) Create TPM signing key for quote generation
+        # 1) Create TPM signing key for quote generation with entropy
         signing_template = build_rsa_key_spec(is_signing_key=True)
+        
+        # Add entropy to make each signing key unique
+        signing_entropy = os.urandom(16)  # 16 bytes of random data
         signing_handle, _, _, _, _ = tpm_context.create_primary(
-            in_sensitive=TPM2B_SENSITIVE_CREATE(),
+            in_sensitive=TPM2B_SENSITIVE_CREATE(
+                sensitive=TPMS_SENSITIVE_CREATE(
+                    data=TPM2B_SENSITIVE_DATA(buffer=signing_entropy)
+                )
+            ),
             in_public=signing_template,
             primary_handle=ESYS_TR.OWNER
         )
@@ -259,10 +267,17 @@ def ClientHello():
         # 2) Generate TPM attestation quote
         quote_b64 = create_tpm_attestation_quote(tpm_context, signing_handle)
         
-        # 3) Create temporary TPM key pair for client communication
+        # 3) Create temporary TPM key pair for client communication with entropy
         temp_template = build_rsa_key_spec(is_signing_key=False, exponent=0)  # implicit 65537
+        
+        # Add entropy to make each temporary key unique
+        temp_entropy = os.urandom(16)  # 16 bytes of random data
         temp_handle, _, _, _, _ = tpm_context.create_primary(
-            in_sensitive=TPM2B_SENSITIVE_CREATE(),
+            in_sensitive=TPM2B_SENSITIVE_CREATE(
+                sensitive=TPMS_SENSITIVE_CREATE(
+                    data=TPM2B_SENSITIVE_DATA(buffer=temp_entropy)
+                )
+            ),
             in_public=temp_template,
             primary_handle=ESYS_TR.OWNER
         )
@@ -275,6 +290,7 @@ def ClientHello():
 
         # 4) Store user data in memory
         TMP_USERS[TmpUser]['temp_template'] = temp_template  # Store the template to recreate the key
+        TMP_USERS[TmpUser]['temp_entropy'] = temp_entropy    # Store the entropy to recreate the key
 
         # 5) Clean up TPM handles to free up transient object space
         tpm_context.flush_context(signing_handle)
@@ -282,7 +298,7 @@ def ClientHello():
 
         # Skip printing for test_connection requests
         if TmpUser != "test_connection":
-            print(f"\n{GREEN}[2. ServerHello] TPM Quote & TmpKey generated{RESET}")
+            pass
         
         # 6) Send back the ServerHello exactly as the spec requires
         return jsonify({
@@ -291,6 +307,12 @@ def ClientHello():
             "TmpPublicKey":   public_key_b64,
         })
 
+    except TSS2_Exception as e:
+        if e.error == TPM2_RC.OBJECT_MEMORY:
+            return "TPM transient object memory full. Please retry shortly.", 503
+        else:
+            print(f"Unexpected TPM error: {e}")
+            return "Internal TPM error", 500
     except Exception as exc:
         log.error("Error in ClientHello", exc_info=exc)
         return jsonify({"Error": "Internal error"}), 500
@@ -311,13 +333,18 @@ def RegisterUser():
         return jsonify({"Error": "Unknown TmpUser"}), 400
 
     try:
-        # Get the temporary key template from stored user data
+        # Get the temporary key template and entropy from stored user data
         temp_template = TMP_USERS[TmpUser]['temp_template']
+        temp_entropy = TMP_USERS[TmpUser]['temp_entropy']
         
-        # Create new TPM context and recreate the temporary key
+        # Create new TPM context and recreate the temporary key with the same entropy
         tmp_context = ESAPI()
         temp_handle, _, _, _, _ = tmp_context.create_primary(
-            in_sensitive=TPM2B_SENSITIVE_CREATE(),
+            in_sensitive=TPM2B_SENSITIVE_CREATE(
+                sensitive=TPMS_SENSITIVE_CREATE(
+                    data=TPM2B_SENSITIVE_DATA(buffer=temp_entropy)
+                )
+            ),
             in_public=temp_template,
             primary_handle=ESYS_TR.OWNER
         )
@@ -381,8 +408,7 @@ def RegisterUser():
         password = bytes(decrypted_pass).decode('utf-8')
         nonce = bytes(decrypted_nonce).decode('utf-8')
         
-        print(f"\n{CYAN}[3. RegisterUser] TPM Decryption Complete{RESET}")
-        print(f"   User: {username} | Pass: {password[:4]}*** | Nonce: {nonce[:4]}***")
+        print(f"{CYAN}Decrypted:{RESET} User: {username} | Pass: {password[:4]}*** | Nonce: {nonce[:4]}***")
         
         # Clean up the temporary user since registration is complete
         del TMP_USERS[TmpUser]
@@ -398,11 +424,13 @@ def RegisterUser():
             # Create persistent key template - use exponent=0 for default (65537)
             persistent_template = build_rsa_key_spec(is_signing_key=False, exponent=0)
             
-            # Create transient primary key with password authentication
+            # Create transient primary key with password authentication and entropy
+            persistent_entropy = os.urandom(16)  # 16 bytes of random data
             transient_handle, _, _, _, _ = persistent_context.create_primary(
                 in_sensitive=TPM2B_SENSITIVE_CREATE(
                     sensitive=TPMS_SENSITIVE_CREATE(
-                        userAuth=TPM2B_AUTH(buffer=password.encode("utf-8")[:16])
+                        userAuth=TPM2B_AUTH(buffer=password.encode("utf-8")[:16]),
+                        data=TPM2B_SENSITIVE_DATA(buffer=persistent_entropy)
                     )
                 ),
                 in_public=persistent_template,
@@ -414,13 +442,17 @@ def RegisterUser():
                 pers_handle = allocate_persistent_handle(persistent_context)
                 try:
                     persistent_context.evict_control(ESYS_TR.OWNER, transient_handle, pers_handle)
-                    break  # Success!
+                    break
                 except TSS2_Exception as e:
                     if e.error == TPM2_RC.NV_DEFINED:
                         print(f"Handle {hex(pers_handle)} already defined, retrying...")
-                        continue  # Try another one
+                        continue
+                    elif e.error == TPM2_RC.OBJECT_MEMORY:
+                        print("TPM transient memory full, backing off and retrying...")
+                        time.sleep(random.uniform(0.1, 0.5))
+                        continue
                     else:
-                        raise  # Something else failed
+                        raise
             else:
                 raise RuntimeError("Failed to persist TPM key after multiple attempts")
             
@@ -442,8 +474,7 @@ def RegisterUser():
             "persistent_handle": pers_handle
         }
 
-        print(f"\n{GREEN}[4. RegisterUserSuccess] Persistent TPM Key Created{RESET}")
-        print(f"   User: {username} registered with persistent handle: {hex(pers_handle)}")
+        print(f"{GREEN}Persistent key created:{RESET} {hex(pers_handle)}")
         
         return jsonify({
             "Message": "RegisterUserSuccess",
@@ -498,15 +529,12 @@ def SecretInfo():
             return Response(status=204)
         
         secret_data = bytes(plain).decode('utf-8')
-        print(f"\n{CYAN}[5. SecretInfo] TPM Decryption Complete{RESET}")
-        print(f"   User: {user} | SecretData: {secret_data}")
+        print(f"{MAGENTA}Secret decrypted:{RESET} {secret_data}")
         
         # Store the secret data in the database
         if "secret_data" not in user_data:
             user_data["secret_data"] = []
         user_data["secret_data"].append(secret_data)
-        
-        print(f"\n{GREEN}[6. DataReceived] Secret stored for MPC{RESET}")
         return jsonify({"Message": "DataReceived"})
         
     except Exception as e:
@@ -526,13 +554,18 @@ def ForgotKey():
     if tmp_user not in TMP_USERS:
         return jsonify({"Error": "Unknown TmpUser"}), 400
 
-    # Get the temporary key template from stored user data
+    # Get the temporary key template and entropy from stored user data
     temp_template = TMP_USERS[tmp_user]["temp_template"]
+    temp_entropy = TMP_USERS[tmp_user]["temp_entropy"]
     try:
-        # Create new TPM context and recreate the temporary key
+        # Create new TPM context and recreate the temporary key with the same entropy
         tpm_context = ESAPI()
         temp_handle, _, _, _, _ = tpm_context.create_primary(
-            in_sensitive=TPM2B_SENSITIVE_CREATE(),
+            in_sensitive=TPM2B_SENSITIVE_CREATE(
+                sensitive=TPMS_SENSITIVE_CREATE(
+                    data=TPM2B_SENSITIVE_DATA(buffer=temp_entropy)
+                )
+            ),
             in_public=temp_template,
             primary_handle=ESYS_TR.OWNER
         )
@@ -572,8 +605,7 @@ def ForgotKey():
     if record["password"] != password:
         return jsonify({"Error": "Bad credentials"}), 403
 
-    print(f"\n{YELLOW}[7. ForgotKey] TPM Key Recovery{RESET}")
-    print(f"   User: {username} | Password verified")
+    print(f"{YELLOW}Key recovered for:{RESET} {username}")
     del TMP_USERS[tmp_user]
 
     # Send RegisterUserSuccess with the fixed public key stored in non-volatile memory
@@ -641,13 +673,11 @@ def GetResult():
     if supplied_password != record["password"]:
         return jsonify({"Error": "Bad credentials"}), 403
 
-    print(f"\n{MAGENTA}[8. GetResult] Computing MPC Result{RESET}")
     print(f"   User: {user} | Password verified")
 
     # 3  Compute the MPC outcome
     num_participants, avg = compute_mpc_result()
 
-    print(f"\n{MAGENTA}[9. ComputationResult] MPC Complete{RESET}")
     print(f"   Participants: {num_participants} | Average: {avg}")
 
     return jsonify({
