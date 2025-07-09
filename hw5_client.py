@@ -17,7 +17,7 @@ YELLOW  = "\033[1;33m"
 MAGENTA = "\033[1;35m"
 RED     = "\033[1;31m"
 
-SERVER_URL = 'http://127.0.0.1:6000'
+SERVER_URL = 'http://127.0.0.1:5000'
 
 def check_server_connectivity():
     """Check if the server is running and accessible."""
@@ -155,12 +155,10 @@ def get_result(username: str, password: str, persistent_pubkey):
 
 if __name__ == '__main__':
     # Check server connectivity first
-    print(f"\nChecking server connectivity at {SERVER_URL}...")
     if not check_server_connectivity():
         print("Server is not accessible!")
         exit(1)
-    print("Server is accessible!\n")
-    
+
     # Generate unique temporary username for this session
     TMP_USER = generate_tmp_user()
     
@@ -183,9 +181,7 @@ if __name__ == '__main__':
 
     # Step 3: RegisterUser 
     resp2_data = register_user(TMP_USER, tmp_public_key, unique_username, unique_password, random_nonce)
-    print(f"{CYAN}[3. RegisterUser] -> Server{RESET}")
-    print(f"   Encrypted: Username + Password + Nonce")
-    
+    print(f"{CYAN}[3. RegisterUser] -> Server{RESET}")    
     # Step 4: RegisterUserSuccess handling 
     pers_pubkey = register_user_success_handling(resp2_data)
     if pers_pubkey is None:
@@ -197,19 +193,17 @@ if __name__ == '__main__':
     secret_plain = str(random.randint(10, 100)).encode() 
     resp3_data = secret_info(unique_username, pers_pubkey, secret_plain)
     print(f"\n{CYAN}[5. SecretInfo] -> Server{RESET}")
-    print(f"   SecretData: {secret_plain.decode()} (encrypted with FixedKey)")
+    print(f"   SecretData: {secret_plain.decode()}")
     # Step 6: DataReceived handling 
-    print(f"\n{GREEN}[6. DataReceived] Secret stored in TPM{RESET}")
+    print(f"\n{GREEN}[6. DataReceived]{RESET}")
     
     # Step 7: ForgotKey (simulate key recovery) 
-    print(f"\n{YELLOW}[7. ForgotKey] Testing Key Recovery{RESET}")
     forgot_resp = forgot_key(unique_username, unique_password)
     print(f"\n{GREEN}[7. ForgotKey] Key Recovered Successfully{RESET}")
     print(f"   RecoveredKey: {forgot_resp['FixedPublicKey'][:24]}...")
 
     # Step 8: GetResult 
     print(f"\n{MAGENTA}[8. GetResult] -> Server{RESET}")
-    print(f"   Requesting MPC computation result...")
     answer = get_result(unique_username, unique_password, pers_pubkey)
     
     # Step 9: ComputationResult
