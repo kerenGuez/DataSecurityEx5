@@ -17,7 +17,7 @@ YELLOW  = "\033[1;33m"
 MAGENTA = "\033[1;35m"
 RED     = "\033[1;31m"
 
-SERVER_URL = 'http://127.0.0.1:5000'
+SERVER_URL = 'http://127.0.0.1:6000'
 
 def check_server_connectivity():
     """Check if the server is running and accessible."""
